@@ -264,6 +264,19 @@ brent(F f, T a, T b, int min_bits, int max_iters, int &iters, bool &failed) {
   return {min(a, b), max(a, b)};
 }
 
+// Keep callers using the older six-argument interface working. Those callers
+// treat an exhausted iteration budget as failure, so preserve that signal
+// when the explicit failure result from the new interface is set.
+template <typename F, typename T>
+inline CCTK_ATTRIBUTE_ALWAYS_INLINE ALGO_HOST ALGO_DEVICE std::pair<T, T>
+brent(F f, T a, T b, int min_bits, int max_iters, int &iters) {
+  bool failed = false;
+  auto result = brent(f, a, b, min_bits, max_iters, iters, failed);
+  if (failed)
+    iters = max_iters;
+  return result;
+}
+
 // Requires function and its derivative
 template <typename F, typename T>
 T newton_raphson(F &&f, T guess, T min, T max, int min_bits, int max_iters,
