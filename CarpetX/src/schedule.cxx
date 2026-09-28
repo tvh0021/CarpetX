@@ -1,8 +1,9 @@
+#include "schedule.hxx"
 #include "driver.hxx"
 #include "fillpatch.hxx"
 #include "io.hxx"
 #include "loop.hxx"
-#include "schedule.hxx"
+#include "sync_restrict_internal.hxx"
 #include "task_manager.hxx"
 #include "timer.hxx"
 #include "valid.hxx"
@@ -13,6 +14,7 @@
 #include <cctki_GHExtensions.h>
 #include <cctki_ScheduleBindings.h>
 #include <cctki_WarnLevel.h>
+#include <util_Table.h>
 
 #include <AMReX_MultiFabUtil.H>
 
@@ -40,6 +42,7 @@ static inline int omp_in_parallel() { return 0; }
 #include <optional>
 #include <tuple>
 #include <type_traits>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -80,10 +83,6 @@ double gettime() {
 // Used to pass active levels from AMReX's regridding functions
 std::optional<active_levels_t> active_levels;
 
-void Reflux(const cGH *cctkGH, int level);
-void Restrict(const cGH *cctkGH, int level, const std::vector<int> &groups);
-void Restrict(const cGH *cctkGH, int level);
-
 namespace {
 // Convert a (direction, face) pair to an AMReX Orientation
 amrex::Orientation orient(int d, int f) {
@@ -91,6 +90,21 @@ amrex::Orientation orient(int d, int f) {
 }
 int GroupStorageCrease(const cGH *cctkGH, int n_groups, const int *groups,
                        const int *requested_tls, int *status, const bool inc);
+
+// Reads only patch 0; cross-patch agreement is enforced by
+// assert_consistent_iterations() at the next loop_* call.
+int WidenMinLevel(int initial_min_level, rat64 target_iteration) {
+  int min_level = initial_min_level;
+  for (int level = min_level - 1; level >= 0; --level) {
+    const rat64 coarse_iteration =
+        ghext->patchdata.at(0).leveldata.at(level).iteration;
+    if (coarse_iteration == target_iteration)
+      min_level = level;
+    else
+      break;
+  }
+  return min_level;
+}
 } // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -339,6 +353,27 @@ GridPtrDesc1::GridPtrDesc1(
               2 * (nghostzones[d] - groupdata.nghostzones.at(d));
 }
 
+GridPtrDesc1::GridPtrDesc1(
+    const GHExt::PatchData::LevelData &leveldata,
+    const GHExt::PatchData::LevelData::GroupData &groupdata,
+    const int component)
+    : GridDesc(leveldata, component) {
+  const amrex::Box &fbx = leveldata.fab->fabbox(component); // allocated array
+  cactus_offset = lbound(fbx);
+  for (int d = 0; d < dim; ++d) {
+    assert(groupdata.nghostzones.at(d) >= 0);
+    assert(groupdata.nghostzones.at(d) <= nghostzones[d]);
+  }
+  for (int d = 0; d < dim; ++d)
+    gimin[d] = nghostzones[d] - groupdata.nghostzones.at(d);
+  for (int d = 0; d < dim; ++d)
+    gimax[d] = lsh[d] - groupdata.indextype.at(d) -
+               (nghostzones[d] - groupdata.nghostzones.at(d));
+  for (int d = 0; d < dim; ++d)
+    gash[d] = ash[d] - groupdata.indextype.at(d) -
+              2 * (nghostzones[d] - groupdata.nghostzones.at(d));
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 cGH *copy_cctkGH(const cGH *restrict const sourceGH) {
@@ -492,6 +527,7 @@ void update_cctkGH(cGH *const cctkGH, const cGH *const sourceGH) {
   if (cctkGH == sourceGH)
     return;
   cctkGH->cctk_iteration = sourceGH->cctk_iteration;
+  cctkGH->cctk_timefac = sourceGH->cctk_timefac;
   cctkGH->cctk_time = sourceGH->cctk_time;
   cctkGH->cctk_delta_time = sourceGH->cctk_delta_time;
   // for (int d = 0; d < dim; ++d)
@@ -1023,6 +1059,31 @@ std::vector<clause_t> decode_clauses(const cFunctionData *restrict attribute,
   return result;
 }
 
+CCTK_REAL get_coarse_mindx() {
+  CCTK_REAL mindx = std::numeric_limits<CCTK_REAL>::infinity();
+  for (const auto &patchdata : ghext->patchdata) {
+    const amrex::Geometry &geom = patchdata.amrcore->Geom(0);
+    const CCTK_REAL *restrict const dx = geom.CellSize();
+    for (int d = 0; d < dim; ++d)
+      mindx = fmin(mindx, dx[d]);
+  }
+  return mindx;
+}
+
+CCTK_REAL get_finest_mindx() {
+  CCTK_REAL mindx = std::numeric_limits<CCTK_REAL>::infinity();
+  for (const auto &patchdata : ghext->patchdata) {
+    const amrex::Geometry &geom = patchdata.amrcore->Geom(0);
+    const CCTK_REAL *restrict const dx = geom.CellSize();
+    CCTK_REAL mindx1 = std::numeric_limits<CCTK_REAL>::infinity();
+    for (int d = 0; d < dim; ++d)
+      mindx1 = fmin(mindx1, dx[d]);
+    mindx1 = ldexp(mindx1, -(int(patchdata.leveldata.size()) - 1));
+    mindx = fmin(mindx, mindx1);
+  }
+  return mindx;
+}
+
 // Schedule initialisation
 int Initialise(tFleshConfig *config) {
   DECLARE_CCTK_PARAMETERS;
@@ -1039,6 +1100,11 @@ int Initialise(tFleshConfig *config) {
     CCTK_ERROR("CarpetX currently requires Cactus::presync_mode = "
                "\"mixed-error\" or \"presync-only\"");
 
+  // Check restrict_during_sync when use_subcycling is on
+  if (use_subcycling && restrict_during_sync)
+    CCTK_ERROR("CarpetX requires CarpetX::restrict_during_sync = "
+               "\"no\" when CarpetX::use_subcycling = \"yes\"");
+
   // Initialise iteration and time
   cctkGH->cctk_iteration = 0;
   cctkGH->cctk_time = *static_cast<const CCTK_REAL *>(
@@ -1046,6 +1112,10 @@ int Initialise(tFleshConfig *config) {
 
   // Initialise schedule
   CCTKi_ScheduleGHInit(cctkGH);
+
+  // STORAGE registry is now populated from schedule.ccl. Lock it before
+  // the first allocation pass (SetupGlobals via CCTKi_InitGHExtensions).
+  ghext->storage_frozen = true;
 
   // Initialise all grid extensions
   CCTKi_InitGHExtensions(cctkGH);
@@ -1112,6 +1182,24 @@ int Initialise(tFleshConfig *config) {
     CCTK_Traverse(cctkGH, "CCTK_RECOVER_VARIABLES");
     CCTK_Traverse(cctkGH, "CCTK_POST_RECOVER_VARIABLES");
 
+    // Restore per-level iteration from checkpoint if available,
+    // otherwise fall back to the synchronized-state formula.
+    const int iteration_ratio = 1 << (ghext->num_levels() - 1);
+    active_levels->loop_serially([&](auto &restrict leveldata) {
+      const int patch = leveldata.patch;
+      const int level = leveldata.level;
+      if (patch < int(ghext->recovered_level_iterations.size()) &&
+          level < int(ghext->recovered_level_iterations.at(patch).size()) &&
+          ghext->recovered_level_iterations.at(patch).at(level).has_value()) {
+        leveldata.iteration =
+            ghext->recovered_level_iterations.at(patch).at(level).value();
+      } else {
+        // Backward compat: old checkpoint without per-level iteration
+        leveldata.iteration = rat64(cctkGH->cctk_iteration) / iteration_ratio;
+      }
+    });
+    ghext->recovered_level_iterations.clear();
+
     active_levels = std::optional<active_levels_t>();
 
     // Enable regridding
@@ -1122,18 +1210,11 @@ int Initialise(tFleshConfig *config) {
     if (CCTK_EQUALS(timestep_choice, "timestep")) {
       cctkGH->cctk_delta_time = timestep;
     } else if (CCTK_EQUALS(timestep_choice, "dtfac")) {
-      CCTK_REAL mindx = 1.0 / 0.0;
-      for (const auto &patchdata : ghext->patchdata) {
-        const amrex::Geometry &geom = patchdata.amrcore->Geom(0);
-        const CCTK_REAL *restrict const dx = geom.CellSize();
-        CCTK_REAL mindx1 = 1.0 / 0.0;
-        for (int d = 0; d < dim; ++d)
-          mindx1 = fmin(mindx1, dx[d]);
-        mindx1 = ldexp(mindx1, -(int(patchdata.leveldata.size()) - 1));
-        mindx = fmin(mindx, mindx1);
-      }
-      cctkGH->cctk_delta_time = dtfac * mindx;
+      cctkGH->cctk_delta_time =
+          dtfac *
+          (ghext->use_subcycling ? get_coarse_mindx() : get_finest_mindx());
     } else {
+      CCTK_ERROR("Unexpected value for 'CarpetX::timestep_choice'");
       abort();
     }
     using std::isfinite;
@@ -1161,18 +1242,11 @@ int Initialise(tFleshConfig *config) {
       if (CCTK_EQUALS(timestep_choice, "timestep")) {
         cctkGH->cctk_delta_time = timestep;
       } else if (CCTK_EQUALS(timestep_choice, "dtfac")) {
-        CCTK_REAL mindx = 1.0 / 0.0;
-        for (const auto &patchdata : ghext->patchdata) {
-          const amrex::Geometry &geom = patchdata.amrcore->Geom(0);
-          const CCTK_REAL *restrict const dx = geom.CellSize();
-          CCTK_REAL mindx1 = 1.0 / 0.0;
-          for (int d = 0; d < dim; ++d)
-            mindx1 = fmin(mindx1, dx[d]);
-          mindx1 = ldexp(mindx1, -(int(patchdata.leveldata.size()) - 1));
-          mindx = fmin(mindx, mindx1);
-        }
-        cctkGH->cctk_delta_time = dtfac * mindx;
+        cctkGH->cctk_delta_time =
+            dtfac *
+            (ghext->use_subcycling ? get_coarse_mindx() : get_finest_mindx());
       } else {
+        CCTK_ERROR("Unexpected value for 'CarpetX::timestep_choice'");
         abort();
       }
       using std::isfinite;
@@ -1324,18 +1398,11 @@ int Initialise(tFleshConfig *config) {
           if (CCTK_EQUALS(timestep_choice, "timestep")) {
             cctkGH->cctk_delta_time = timestep;
           } else if (CCTK_EQUALS(timestep_choice, "dtfac")) {
-            CCTK_REAL mindx = 1.0 / 0.0;
-            for (const auto &patchdata : ghext->patchdata) {
-              const amrex::Geometry &geom = patchdata.amrcore->Geom(0);
-              const CCTK_REAL *restrict const dx = geom.CellSize();
-              CCTK_REAL mindx1 = 1.0 / 0.0;
-              for (int d = 0; d < dim; ++d)
-                mindx1 = fmin(mindx1, dx[d]);
-              mindx1 = ldexp(mindx1, -(int(patchdata.leveldata.size()) - 1));
-              mindx = fmin(mindx, mindx1);
-            }
-            cctkGH->cctk_delta_time = dtfac * mindx;
+            cctkGH->cctk_delta_time =
+                dtfac * (ghext->use_subcycling ? get_coarse_mindx()
+                                               : get_finest_mindx());
           } else {
+            CCTK_ERROR("Unexpected value for 'CarpetX::timestep_choice'");
             abort();
           }
           using std::isfinite;
@@ -1362,23 +1429,39 @@ int Initialise(tFleshConfig *config) {
   CCTK_VINFO("Initialized %d levels", ghext->num_levels());
 
   assert(!active_levels);
-  active_levels = std::make_optional<active_levels_t>();
+  // Widen from the finest level so the range matches the one under which
+  // a checkpoint was written (recovery under subcycling).
+  const int max_level = ghext->num_levels();
+  const rat64 finest_iteration =
+      ghext->patchdata.at(0).leveldata.at(max_level - 1).iteration;
+  const int min_level = WidenMinLevel(max_level - 1, finest_iteration);
+  active_levels = std::make_optional<active_levels_t>(min_level, max_level);
+
+  // After widening active_levels from min_level, sync cctk_timefac with the
+  // finest level traversed; mirrors the assignment in the evolve loop.
+  cctkGH->cctk_timefac = ghext->use_subcycling ? (1 << min_level) : 1;
 
   if (!restrict_during_sync) {
     // Restrict
     assert(active_levels);
     active_levels->loop_fine_to_coarse([&](const auto &leveldata) {
-      if (leveldata.level != ghext->num_levels() - 1)
+      if (leveldata.level < ghext->num_levels() - 1)
         Restrict(cctkGH, leveldata.level);
     });
+    // Prolongation
+    ProlongateRestrictedGFs(cctkGH);
     CCTK_Traverse(cctkGH, "CCTK_POSTRESTRICT");
   }
 
   // Checkpoint, analysis, output
   CCTK_Traverse(cctkGH, "CCTK_POSTSTEP");
   CCTK_Traverse(cctkGH, "CCTK_CPINITIAL");
-  CCTK_Traverse(cctkGH, "CCTK_ANALYSIS");
-  CCTK_OutputGH(cctkGH);
+  if (!config->recovered) {
+    CCTK_Traverse(cctkGH, "CCTK_ANALYSIS");
+  }
+  if (out_initial_data) {
+    CCTK_OutputGH(cctkGH);
+  }
 
   active_levels = std::optional<active_levels_t>();
 
@@ -1448,8 +1531,10 @@ void InvalidateTimelevels(cGH *restrict const cctkGH) {
       const auto &patchdata0 = ghext->patchdata.at(0);
       const auto &leveldata0 = patchdata0.leveldata.at(0);
       const auto &groupdata0 = *leveldata0.groupdata.at(gi);
-      if (!groupdata0.do_checkpoint) {
+      if (!groupdata0.do_evolve) {
         const int ntls0 = groupdata0.mfab.size();
+        if (ntls0 == 0)
+          continue;
         assert(active_levels);
         active_levels->loop_serially([&](const auto &restrict leveldata) {
           auto &restrict groupdata = *leveldata.groupdata.at(gi);
@@ -1472,9 +1557,11 @@ void InvalidateTimelevels(cGH *restrict const cctkGH) {
 
       auto &restrict globaldata = ghext->globaldata;
       auto &restrict arraygroupdata = *globaldata.arraygroupdata.at(gi);
-      if (!arraygroupdata.do_checkpoint) {
+      if (!arraygroupdata.do_evolve) {
         // Invalidate all time levels
         const int ntls = arraygroupdata.data.size();
+        if (ntls == 0)
+          continue;
         for (int tl = 0; tl < ntls; ++tl)
           for (int vi = 0; vi < arraygroupdata.numvars; ++vi)
             // TODO: handle this more nicely
@@ -1498,8 +1585,6 @@ void CycleTimelevels(cGH *restrict const cctkGH) {
   static Timer timer("CycleTimelevels");
   Interval interval(timer);
 
-  cctkGH->cctk_iteration += 1;
-  cctkGH->cctk_time += cctkGH->cctk_delta_time;
   update_cctkGHs(cctkGH);
 
   // TODO: Parallelize over groups
@@ -1516,7 +1601,9 @@ void CycleTimelevels(cGH *restrict const cctkGH) {
       const auto &leveldata0 = patchdata0.leveldata.at(0);
       const auto &groupdata0 = *leveldata0.groupdata.at(gi);
       const int ntls0 = groupdata0.mfab.size();
-      const nan_handling_t nan_handling = groupdata0.do_checkpoint
+      if (ntls0 == 0)
+        continue;
+      const nan_handling_t nan_handling = groupdata0.do_evolve
                                               ? nan_handling_t::forbid_nans
                                               : nan_handling_t::allow_nans;
 
@@ -1531,14 +1618,50 @@ void CycleTimelevels(cGH *restrict const cctkGH) {
                  groupdata.mfab.end());
           rotate(groupdata.valid.begin(), groupdata.valid.end() - 1,
                  groupdata.valid.end());
-          for (int vi = 0; vi < groupdata.numvars; ++vi)
-            groupdata.valid.at(0).at(vi).set_all(valid_t(), []() {
-              return "CycletimeLevels (invalidate current time level)";
-            });
+          if (groupdata.do_evolve) {
+            // Evolved state: the integrator must write a fresh current time
+            // level, so invalidate it (the trailing poison_invalid_gf then
+            // fills it with NaN).
+            for (int vi = 0; vi < groupdata.numvars; ++vi)
+              groupdata.valid.at(0).at(vi).set_all(valid_t(), []() {
+                return "CycletimeLevels (invalidate current time level)";
+              });
+          } else {
+            // Non-evolved multi-timelevel group: tl=1 holds the genuine
+            // previous-step state. Seed tl=0 with it so RHS reads before the
+            // owning thorn's refill see a valid (lagged) value. tl=1 is left
+            // untouched for the subcycling prolongation blend. Both timelevels
+            // share BoxArray/DistributionMap, so an in-place Copy (not
+            // ParallelCopy) over interior + ghost cells is valid.
+            amrex::MultiFab::Copy(*groupdata.mfab.at(0), *groupdata.mfab.at(1),
+                                  0, 0, groupdata.numvars,
+                                  groupdata.mfab.at(0)->nGrowVect());
+            for (int vi = 0; vi < groupdata.numvars; ++vi)
+              groupdata.valid.at(0).at(vi).set_all(
+                  groupdata.valid.at(1).at(vi).get(), []() {
+                    return "CycleTimelevels (seed current time level from old "
+                           "time level)";
+                  });
+          }
+          // enter_local_mode caches mfab pointers into local_cctkGH->data;
+          // after rotating mfab we must rebind so CCTK_VarDataPtrI sees
+          // the new slots.
+          for (auto &restrict local_cctkGH_ptr : leveldata.local_cctkGHs) {
+            cGH *const local_cctkGH = local_cctkGH_ptr.get();
+            const int component = local_cctkGH->cctk_component;
+            const GridPtrDesc1 grid1(leveldata, groupdata, component);
+            for (int tl = 0; tl < ntls; ++tl) {
+              const amrex::Array4<CCTK_REAL> vars =
+                  groupdata.mfab.at(tl)->array(component);
+              for (int vi = 0; vi < groupdata.numvars; ++vi)
+                local_cctkGH->data[groupdata.firstvarindex + vi][tl] =
+                    grid1.ptr(vars, vi);
+            }
+          }
         }
         // All time levels (except the current) must be valid everywhere for
         // checkpointed groups
-        if (groupdata.do_checkpoint) {
+        if (groupdata.do_evolve) {
           for (int tl = (ntls == 1 ? 0 : 1); tl < ntls; ++tl) {
             // it is only possible to sync time-level zero
             if (tl == 0 && presync_only) {
@@ -1554,7 +1677,7 @@ void CycleTimelevels(cGH *restrict const cctkGH) {
         }
       });
       for (int vi = 0; vi < groupdata0.numvars; ++vi) {
-        if (ntls0 > 1)
+        if (ntls0 > 1 && groupdata0.do_evolve)
           poison_invalid_gf(*active_levels, gi, vi, 0);
         for (int tl = 0; tl < ntls0; ++tl)
           check_valid_gf(*active_levels, gi, vi, tl, nan_handling,
@@ -1564,10 +1687,12 @@ void CycleTimelevels(cGH *restrict const cctkGH) {
 
       auto &restrict globaldata = ghext->globaldata;
       auto &restrict arraygroupdata = *globaldata.arraygroupdata.at(gi);
-      const nan_handling_t nan_handling = arraygroupdata.do_checkpoint
+      const nan_handling_t nan_handling = arraygroupdata.do_evolve
                                               ? nan_handling_t::forbid_nans
                                               : nan_handling_t::allow_nans;
       const int ntls = arraygroupdata.data.size();
+      if (ntls == 0)
+        continue;
       // Rotate time levels and invalidate current time level
       if (ntls > 1) {
         rotate(arraygroupdata.data.begin(), arraygroupdata.data.end() - 1,
@@ -1634,6 +1759,14 @@ int Evolve(tFleshConfig *config) {
 
     assert(!active_levels);
 
+    // Find smallest iteration number. Levels at this iteration will
+    // be evolved.
+    rat64 iteration = ghext->patchdata.at(0).leveldata.at(0).iteration;
+    using std::min;
+    for (const auto &patchdata : ghext->patchdata)
+      for (const auto &leveldata : patchdata.leveldata)
+        iteration = min(iteration, leveldata.iteration);
+
     // TODO: Move regridding into a function
     if (regrid_every > 0 && cctkGH->cctk_iteration % regrid_every == 0) {
 #pragma omp critical
@@ -1642,6 +1775,16 @@ int Evolve(tFleshConfig *config) {
       Interval interval(timer);
 
       for (const auto &patchdata : ghext->patchdata) {
+
+        int min_active_level = -1;
+        for (int level = patchdata.leveldata.size() - 1; level >= 0; --level) {
+          if (patchdata.leveldata.at(level).iteration != iteration) {
+            break;
+          }
+          min_active_level = level;
+        }
+        assert(min_active_level != -1);
+
         const int old_numlevels = patchdata.amrcore->finestLevel() + 1;
         patchdata.amrcore->level_modified.clear();
         patchdata.amrcore->level_modified.resize(old_numlevels, false);
@@ -1666,7 +1809,7 @@ int Evolve(tFleshConfig *config) {
         }
         patchdata.amrcore->SetMaxGridSize(max_grid_sizes_vec);
 
-        patchdata.amrcore->regrid(0, time);
+        patchdata.amrcore->regrid(min_active_level, time);
 
         const int new_numlevels = patchdata.amrcore->finestLevel() + 1;
         const int max_numlevels = patchdata.amrcore->maxLevel() + 1;
@@ -1722,18 +1865,11 @@ int Evolve(tFleshConfig *config) {
         if (CCTK_EQUALS(timestep_choice, "timestep")) {
           cctkGH->cctk_delta_time = timestep;
         } else if (CCTK_EQUALS(timestep_choice, "dtfac")) {
-          CCTK_REAL mindx = 1.0 / 0.0;
-          for (const auto &patchdata : ghext->patchdata) {
-            const amrex::Geometry &geom = patchdata.amrcore->Geom(0);
-            const CCTK_REAL *restrict const dx = geom.CellSize();
-            CCTK_REAL mindx1 = 1.0 / 0.0;
-            for (int d = 0; d < dim; ++d)
-              mindx1 = fmin(mindx1, dx[d]);
-            mindx1 = ldexp(mindx1, -(int(patchdata.leveldata.size()) - 1));
-            mindx = fmin(mindx, mindx1);
-          }
-          cctkGH->cctk_delta_time = dtfac * mindx;
+          cctkGH->cctk_delta_time =
+              dtfac *
+              (ghext->use_subcycling ? get_coarse_mindx() : get_finest_mindx());
         } else {
+          CCTK_ERROR("Unexpected value for 'CarpetX::timestep_choice'");
           abort();
         }
         using std::isfinite;
@@ -1752,21 +1888,21 @@ int Evolve(tFleshConfig *config) {
       }
     } // Regrid
 
-    // Find smallest iteration number. Levels at this iteration will
-    // be evolved.
-    rat64 iteration = ghext->patchdata.at(0).leveldata.at(0).iteration;
-    using std::min;
+    rat64 delta_iteration =
+        ghext->patchdata.at(0).leveldata.at(0).delta_iteration;
     for (const auto &patchdata : ghext->patchdata)
       for (const auto &leveldata : patchdata.leveldata)
-        iteration = min(iteration, leveldata.iteration);
+        delta_iteration = min(delta_iteration, leveldata.delta_iteration);
+
+    cctkGH->cctk_iteration += 1;
 
     // Loop over all levels, in batches that combine levels that don't
     // subcycle. The level range is [min_level, max_level).
-    int min_level = 0;
-    while (min_level < ghext->num_levels()) {
-      // Find end of batch
-      int max_level = min_level + 1;
+    for (int min_level = 0, max_level; min_level < ghext->num_levels();
+         min_level = max_level) {
+      max_level = min_level + 1;
 
+      // Find end of batch
       while (max_level < ghext->num_levels()) {
         bool level_is_subcycling_level = false;
         for (const auto &patchdata : ghext->patchdata)
@@ -1781,18 +1917,32 @@ int Evolve(tFleshConfig *config) {
       // Skip this batch of levels if it is not active at the current
       // iteration
       rat64 level_iteration = -1;
-      for (const auto &patchdata : ghext->patchdata)
-        if (min_level < int(patchdata.leveldata.size()))
+      rat64 level_delta_iteration = -1;
+      for (const auto &patchdata : ghext->patchdata) {
+        if (min_level < int(patchdata.leveldata.size())) {
           level_iteration = patchdata.leveldata.at(min_level).iteration;
+          level_delta_iteration =
+              patchdata.leveldata.at(min_level).delta_iteration;
+          break;
+        }
+      }
       assert(level_iteration != -1);
+      assert(level_delta_iteration != -1);
+      // Skip those evolved coarse levels while evolving the fine levels to
+      // catch up
       if (level_iteration > iteration)
-        break;
+        continue;
 
+      // must not terminate loop iteration due to active_levels being reset at
+      // bootom of loop body
       active_levels = std::make_optional<active_levels_t>(min_level, max_level);
 
       // Advance iteration number on this batch of levels
+      level_iteration += level_delta_iteration;
       active_levels->loop_serially([&](auto &restrict leveldata) {
         leveldata.iteration += leveldata.delta_iteration;
+        assert(level_iteration == leveldata.iteration);
+        assert(level_delta_iteration == leveldata.delta_iteration);
       });
 
       // We cannot invalidate all non-evolved variables. ODESolvers
@@ -1801,6 +1951,12 @@ int Evolve(tFleshConfig *config) {
       // InvalidateTimelevels(cctkGH);
 
       CycleTimelevels(cctkGH);
+
+      cctkGH->cctk_timefac = ghext->use_subcycling ? (1 << min_level) : 1;
+      cctkGH->cctk_time =
+          ghext->use_subcycling
+              ? cctkGH->cctk_delta_time * double(level_iteration)
+              : cctkGH->cctk_time + cctkGH->cctk_delta_time;
 
       CCTK_Traverse(cctkGH, "CCTK_PRESTEP");
       CCTK_Traverse(cctkGH, "CCTK_EVOL");
@@ -1811,24 +1967,36 @@ int Evolve(tFleshConfig *config) {
       for (int level = ghext->num_levels() - 2; level >= 0; --level)
         Reflux(cctkGH, level);
 
-      if (!restrict_during_sync) {
-        // Restrict
-        // TODO: These loop bounds are wrong for subcycling
-        for (int level = ghext->num_levels() - 2; level >= 0; --level)
-          Restrict(cctkGH, level);
-        CCTK_Traverse(cctkGH, "CCTK_POSTRESTRICT");
+      // reset active_levels to include all levels that have caught up to the
+      // current timestep
+      min_level = WidenMinLevel(min_level, level_iteration);
+      active_levels = std::make_optional<active_levels_t>(min_level, max_level);
+
+      if (max_level == ghext->num_levels()) {
+        if (!restrict_during_sync) {
+          // Restrict
+          active_levels->loop_fine_to_coarse([&](const auto &leveldata) {
+            if (leveldata.level < ghext->num_levels() - 1)
+              Restrict(cctkGH, leveldata.level);
+          });
+          // Prolongation
+          ProlongateRestrictedGFs(cctkGH);
+          CCTK_Traverse(cctkGH, "CCTK_POSTRESTRICT");
+        }
       }
 
       CCTK_Traverse(cctkGH, "CCTK_POSTSTEP");
-      CCTK_Traverse(cctkGH, "CCTK_CHECKPOINT");
       CCTK_Traverse(cctkGH, "CCTK_ANALYSIS");
-      const double output_start_time = gettime();
-      CCTK_OutputGH(cctkGH);
-      const double output_finish_time = gettime();
-      total_evolution_output_time += output_finish_time - output_start_time;
+    } // for min_level, max_level
 
-      active_levels = std::optional<active_levels_t>();
-    } // for min_level
+    CCTK_Traverse(cctkGH, "CCTK_CHECKPOINT");
+    const double output_start_time = gettime();
+    CCTK_OutputGH(cctkGH);
+    const double output_finish_time = gettime();
+    total_evolution_output_time += output_finish_time - output_start_time;
+
+    // Mark all levels inactive now that we are done processing a time step
+    active_levels = std::optional<active_levels_t>();
 
     const double waiting_start_time = gettime();
     MPI_Barrier(MPI_COMM_WORLD);
@@ -1922,7 +2090,14 @@ int Shutdown(tFleshConfig *config) {
   CCTK_VINFO("Shutting down...");
 
   assert(!active_levels);
-  active_levels = std::make_optional<active_levels_t>();
+  // CCTK_TERMINATE must run on the same level range that completed the last
+  // full iteration; under subcycling, that includes coarser time-aligned
+  // levels.
+  const int max_level = ghext->num_levels();
+  const rat64 finest_iteration =
+      ghext->patchdata.at(0).leveldata.at(max_level - 1).iteration;
+  const int min_level = WidenMinLevel(max_level - 1, finest_iteration);
+  active_levels = std::make_optional<active_levels_t>(min_level, max_level);
 
   CCTK_Traverse(cctkGH, "CCTK_TERMINATE");
 
@@ -1935,6 +2110,68 @@ int Shutdown(tFleshConfig *config) {
   assert(!ghext);
 
   return 0;
+}
+
+// Validate that every group referenced by READS/WRITES/INVALIDATES/SYNC
+// has storage activated. Aborts via CCTK_VERROR on the first scheduled
+// function that violates the invariant. See .tasks/storage-check/.
+static void check_storage_clauses(const cFunctionData *restrict attribute) {
+  int offender_count = 0;
+
+  const auto group_inactive = [](int gi) {
+    return ghext->active_timelevels.at(gi) == 0;
+  };
+
+  const auto report = [&](const char *clause_kind, int gi, int vi, int tl) {
+    ++offender_count;
+    const char *const groupname = CCTK_FullGroupName(gi);
+    if (vi >= 0) {
+      const int first_var = CCTK_FirstVarIndexI(gi);
+      const char *const varname = CCTK_VarName(first_var + vi);
+      CCTK_VWARN(CCTK_WARN_ALERT,
+                 "Storage check: %s::%s (%s) clause %s references "
+                 "group %s variable %s timelevel %d without active STORAGE",
+                 attribute->thorn, attribute->routine, attribute->where,
+                 clause_kind, groupname ? groupname : "<unknown>",
+                 varname ? varname : "<unknown>", tl);
+    } else {
+      CCTK_VWARN(CCTK_WARN_ALERT,
+                 "Storage check: %s::%s (%s) clause %s references "
+                 "group %s without active STORAGE",
+                 attribute->thorn, attribute->routine, attribute->where,
+                 clause_kind, groupname ? groupname : "<unknown>");
+    }
+  };
+
+  for (int n = 0; n < attribute->n_RDWR; ++n) {
+    const RDWR_entry &entry = attribute->RDWR[n];
+    if (entry.where_rd == 0 && entry.where_wr == 0 && entry.where_inv == 0)
+      continue;
+    const int gi = CCTK_GroupIndexFromVarI(entry.varindex);
+    assert(gi >= 0);
+    if (!group_inactive(gi))
+      continue;
+    const int vi = entry.varindex - CCTK_FirstVarIndexI(gi);
+    if (entry.where_rd != 0)
+      report("READS", gi, vi, entry.timelevel);
+    if (entry.where_wr != 0)
+      report("WRITES", gi, vi, entry.timelevel);
+    if (entry.where_inv != 0)
+      report("INVALIDATES", gi, vi, entry.timelevel);
+  }
+
+  for (int n = 0; n < attribute->n_SyncGroups; ++n) {
+    const int gi = attribute->SyncGroups[n];
+    if (!group_inactive(gi))
+      continue;
+    report("SYNC", gi, /*vi=*/-1, /*tl=*/0);
+  }
+
+  if (offender_count > 0)
+    CCTK_VERROR("Storage check: %s::%s (%s) has %d schedule clause%s "
+                "referencing groups without active STORAGE; aborting",
+                attribute->thorn, attribute->routine, attribute->where,
+                offender_count, offender_count == 1 ? "" : "s");
 }
 
 // Call a scheduled function
@@ -1971,6 +2208,18 @@ int CallFunction(void *function, cFunctionData *restrict attribute,
 
   assert(active_levels);
 
+  {
+    static std::unordered_set<cFunctionData *> validated;
+    cFunctionData *const key = attribute;
+    bool needs_check;
+#pragma omp critical(CarpetX_CallFunction)
+    {
+      needs_check = validated.insert(key).second;
+    }
+    if (needs_check)
+      check_storage_clauses(attribute);
+  }
+
   if (CCTK_EQUALS(presync_mode, "presync-only")) {
     const std::vector<clause_t> &reads =
         decode_clauses(attribute, rdwr_t::read);
@@ -1998,11 +2247,13 @@ int CallFunction(void *function, cFunctionData *restrict attribute,
     const std::vector<clause_t> &reads =
         decode_clauses(attribute, rdwr_t::read);
     for (const auto &rd : reads) {
+      if (ghext->active_timelevels.at(rd.gi) == 0)
+        continue;
       if (CCTK_GroupTypeI(rd.gi) == CCTK_GF) {
         const auto &patchdata0 = ghext->patchdata.at(0);
         const auto &leveldata0 = patchdata0.leveldata.at(0);
         const auto &groupdata0 = *leveldata0.groupdata.at(rd.gi);
-        const nan_handling_t nan_handling = groupdata0.do_checkpoint
+        const nan_handling_t nan_handling = groupdata0.do_evolve
                                                 ? nan_handling_t::forbid_nans
                                                 : nan_handling_t::allow_nans;
 
@@ -2031,7 +2282,7 @@ int CallFunction(void *function, cFunctionData *restrict attribute,
 
         const auto &restrict arraygroupdata =
             *ghext->globaldata.arraygroupdata.at(rd.gi);
-        const nan_handling_t nan_handling = arraygroupdata.do_checkpoint
+        const nan_handling_t nan_handling = arraygroupdata.do_evolve
                                                 ? nan_handling_t::forbid_nans
                                                 : nan_handling_t::allow_nans;
         const valid_t &need = rd.valid;
@@ -2069,6 +2320,8 @@ int CallFunction(void *function, cFunctionData *restrict attribute,
     const std::vector<clause_t> &writes =
         decode_clauses(attribute, rdwr_t::write);
     for (const auto &wr : writes) {
+      if (ghext->active_timelevels.at(wr.gi) == 0)
+        continue;
       clause_t cl = wr;
       cl.valid = valid_t();
       valid_t need;
@@ -2184,7 +2437,7 @@ int CallFunction(void *function, cFunctionData *restrict attribute,
         const auto &patchdata0 = ghext->patchdata.at(0);
         const auto &leveldata0 = patchdata0.leveldata.at(0);
         const auto &groupdata0 = *leveldata0.groupdata.at(wr.gi);
-        const nan_handling_t nan_handling = groupdata0.do_checkpoint
+        const nan_handling_t nan_handling = groupdata0.do_evolve
                                                 ? nan_handling_t::forbid_nans
                                                 : nan_handling_t::allow_nans;
 
@@ -2215,7 +2468,7 @@ int CallFunction(void *function, cFunctionData *restrict attribute,
       } else { // CCTK_ARRAY or CCTK_SCALAR
         auto &restrict arraygroupdata =
             *ghext->globaldata.arraygroupdata.at(wr.gi);
-        const nan_handling_t nan_handling = arraygroupdata.do_checkpoint
+        const nan_handling_t nan_handling = arraygroupdata.do_evolve
                                                 ? nan_handling_t::forbid_nans
                                                 : nan_handling_t::allow_nans;
         const valid_t &provided = wr.valid;
@@ -2250,7 +2503,7 @@ int CallFunction(void *function, cFunctionData *restrict attribute,
         const auto &patchdata0 = ghext->patchdata.at(0);
         const auto &leveldata0 = patchdata0.leveldata.at(0);
         const auto &groupdata0 = *leveldata0.groupdata.at(inv.gi);
-        const nan_handling_t nan_handling = groupdata0.do_checkpoint
+        const nan_handling_t nan_handling = groupdata0.do_evolve
                                                 ? nan_handling_t::forbid_nans
                                                 : nan_handling_t::allow_nans;
 
@@ -2281,7 +2534,7 @@ int CallFunction(void *function, cFunctionData *restrict attribute,
       } else { // CCTK_ARRAY or CCTK_SCALAR
         auto &restrict arraygroupdata =
             *ghext->globaldata.arraygroupdata.at(inv.gi);
-        const nan_handling_t nan_handling = arraygroupdata.do_checkpoint
+        const nan_handling_t nan_handling = arraygroupdata.do_evolve
                                                 ? nan_handling_t::forbid_nans
                                                 : nan_handling_t::allow_nans;
         const valid_t &invalidated = inv.valid;
@@ -2311,549 +2564,6 @@ int CallFunction(void *function, cFunctionData *restrict attribute,
   return didsync;
 }
 
-bool sync_active = false; // Catch recursive calls
-
-struct mark_sync_active {
-  mark_sync_active() {
-    if (sync_active)
-      CCTK_ERROR(
-          "Recursive call to SyncGroupsByDirI. Maybe you are syncing grid "
-          "functions in the \"restrict\" bin while the parameter "
-          "\"restrict_during_sync\" is true?");
-    sync_active = true;
-  }
-  ~mark_sync_active() { sync_active = false; }
-};
-
-int SyncGroupsByDirI(const cGH *restrict cctkGH, int numgroups,
-                     const int *groups0, const int *directions) {
-  DECLARE_CCTK_PARAMETERS;
-
-  assert(in_global_mode(cctkGH));
-
-  mark_sync_active marked;
-
-  static Timer timer("Sync");
-  Interval interval(timer);
-
-  assert(cctkGH);
-  assert(numgroups >= 0);
-  assert(groups0);
-
-  if (verbose) {
-    std::ostringstream buf;
-    for (int n = 0; n < numgroups; ++n) {
-      if (n != 0)
-        buf << ", ";
-      buf << CCTK_FullGroupName(groups0[n]);
-    }
-#pragma omp critical
-    CCTK_VINFO("SyncGroups %s", buf.str().c_str());
-  }
-
-  const int gi_regrid_error = CCTK_GroupIndex("CarpetXRegrid::regrid_error");
-  assert(gi_regrid_error >= 0);
-
-  std::vector<int> groups;
-  for (int n = 0; n < numgroups; ++n) {
-    const int gi = groups0[n];
-    if (CCTK_GroupTypeI(gi) != CCTK_GF)
-      continue;
-    // Don't restrict the regridding error
-    if (gi == gi_regrid_error)
-      continue;
-    groups.push_back(gi);
-  }
-
-  // Skip groups that have valid ghosts and boundaries
-  if (CCTK_EQUALS(presync_mode, "presync-only")) {
-    active_levels->loop_serially([&](auto &restrict leveldata) {
-      std::vector<int> new_groups;
-      for (const int gi : groups) {
-        auto &restrict groupdata = *leveldata.groupdata.at(gi);
-        bool need_sync = false;
-        for (int tl = 0; tl < int(groupdata.valid.size()); tl++) {
-          if (need_sync)
-            break;
-          auto &timeleveldata = groupdata.valid.at(tl);
-          for (int vi = 0; vi < int(timeleveldata.size()); vi++) {
-            if (need_sync)
-              break;
-            valid_t have = groupdata.valid.at(tl).at(vi).get();
-            if (!have.valid_ghosts || !have.valid_outer) {
-              need_sync = true;
-            }
-          }
-        }
-        if (need_sync) {
-          new_groups.push_back(gi);
-        }
-      }
-      groups = new_groups;
-    });
-    if (groups.size() == 0) {
-      return 0;
-    }
-  }
-
-  if (restrict_during_sync) {
-    active_levels->loop_fine_to_coarse([&](const auto &leveldata) {
-      if (leveldata.level < ghext->num_levels() - 1)
-        Restrict(cctkGH, leveldata.level, groups);
-    });
-    // FIXME: cannot call POSTRESTRICT since this could contain a SYNC leading
-    // to an infinite loop. This means that outer boundaries will be left
-    // invalid after an implicit restrict
-    // CCTK_Traverse(cctkGH, "CCTK_POSTRESTRICT");
-  }
-
-  static const bool have_multipatch_boundaries =
-      CCTK_IsFunctionAliased("MultiPatch_Interpolate");
-
-  // Check preconditions
-  for (const int gi : groups) {
-    const auto &patchdata0 = ghext->patchdata.at(0);
-    const auto &leveldata0 = patchdata0.leveldata.at(0);
-    const auto &groupdata0 = *leveldata0.groupdata.at(gi);
-    const nan_handling_t nan_handling = groupdata0.do_checkpoint
-                                            ? nan_handling_t::forbid_nans
-                                            : nan_handling_t::allow_nans;
-    // We always sync all directions.
-    // If there is more than one time level, then we don't sync the
-    // oldest.
-    // TODO: during evolution, sync only one time level
-    const int ntls0 = groupdata0.mfab.size();
-    const int sync_tl0 = ntls0 > 1 ? ntls0 - 1 : ntls0;
-
-    active_levels->loop_serially([&](auto &restrict leveldata) {
-      auto &restrict groupdata = *leveldata.groupdata.at(gi);
-
-      if (leveldata.level > 0) {
-
-        const int level = leveldata.level;
-        const auto &restrict coarseleveldata =
-            ghext->patchdata.at(leveldata.patch).leveldata.at(level - 1);
-        auto &restrict coarsegroupdata = *coarseleveldata.groupdata.at(gi);
-        assert(coarsegroupdata.numvars == groupdata.numvars);
-
-        for (int tl = 0; tl < sync_tl0; ++tl) {
-          for (int vi = 0; vi < groupdata.numvars; ++vi) {
-            error_if_invalid(coarsegroupdata, vi, tl, make_valid_int(), []() {
-              return "SyncGroupsByDirI on coarse level before prolongation";
-            });
-          }
-        } // for tl
-
-      } // if leveldata.level > 0
-
-      for (int tl = 0; tl < sync_tl0; ++tl) {
-        for (int vi = 0; vi < groupdata.numvars; ++vi) {
-          // Synchronization only uses the interior
-          error_if_invalid(groupdata, vi, tl, make_valid_int(),
-                           []() { return "SyncGroupsByDirI before syncing"; });
-          groupdata.valid.at(tl).at(vi).set_invalid(make_valid_ghosts(), []() {
-            return "SyncGroupsByDirI before syncing: "
-                   "Mark ghost zones as invalid";
-          });
-        }
-      } // for tl
-    });
-
-    active_levels_t active_fine_levels = *active_levels;
-    using std::max;
-    active_fine_levels.min_level = max(active_fine_levels.min_level, 1);
-    for (int tl = 0; tl < sync_tl0; ++tl) {
-      for (int vi = 0; vi < groupdata0.numvars; ++vi) {
-        check_valid_gf(active_fine_levels, gi, vi, tl, nan_handling, []() {
-          return "SyncGroupsByDirI on coarse level before prolongation";
-        });
-        poison_invalid_gf(*active_levels, gi, vi, tl);
-        check_valid_gf(*active_levels, gi, vi, tl, nan_handling,
-                       []() { return "SyncGroupsByDirI before syncing"; });
-      }
-    } // for tl
-  } // for gi
-
-  // We need to loop over groups, patches, and levels in a definite
-  // order so that AMReX's communication pattern does not get
-  // confused. Therefore all the loops here are serial. The only
-  // parallelization happens within AMReX and within our boundary
-  // conditions. This is not efficient.
-
-  task_manager tasks1;
-  task_manager tasks2;
-  task_manager tasks3;
-
-  for (const int gi : groups) {
-    active_levels->loop_serially([&](auto &restrict leveldata) {
-      auto &restrict groupdata = *leveldata.groupdata.at(gi);
-
-      // We always sync all directions.
-      // If there is more than one time level, then we don't sync the
-      // oldest.
-      // TODO: during evolution, sync only one time level
-      const int ntls = groupdata.mfab.size();
-      const int sync_tl = ntls > 1 ? ntls - 1 : ntls;
-
-      if (leveldata.level == 0) {
-        // Copy from adjacent boxes on same level
-
-        for (int tl = 0; tl < sync_tl; ++tl) {
-          tasks1.submit_serially([&tasks2, &leveldata, &groupdata, tl]() {
-            FillPatch_Sync(tasks2, groupdata, *groupdata.mfab.at(tl),
-                           ghext->patchdata.at(leveldata.patch)
-                               .amrcore->Geom(leveldata.level));
-          });
-        } // for tl
-
-      } else { // if leveldata.level > 0
-        // Copy from adjacent boxes on same level, and interpolate
-        // from next coarser level
-
-        const int level = leveldata.level;
-        const auto &restrict coarseleveldata =
-            ghext->patchdata.at(leveldata.patch).leveldata.at(level - 1);
-        auto &restrict coarsegroupdata = *coarseleveldata.groupdata.at(gi);
-        assert(coarsegroupdata.numvars == groupdata.numvars);
-
-        amrex::Interpolater *const interpolator = groupdata.interpolator;
-
-        for (int tl = 0; tl < sync_tl; ++tl) {
-
-          tasks1.submit_serially([&tasks2, &tasks3, &leveldata, &groupdata,
-                                  &coarsegroupdata, interpolator, tl]() {
-            FillPatch_ProlongateGhosts(tasks2, tasks3, groupdata,
-                                       coarsegroupdata, *groupdata.mfab.at(tl),
-                                       *coarsegroupdata.mfab.at(tl),
-                                       ghext->patchdata.at(leveldata.patch)
-                                           .amrcore->Geom(leveldata.level),
-                                       ghext->patchdata.at(leveldata.patch)
-                                           .amrcore->Geom(leveldata.level - 1),
-                                       interpolator, groupdata.bcrecs);
-          });
-
-        } // for tl
-
-      } // if leveldata.level > 0
-    });
-  } // for gi
-
-  tasks1.run_tasks_serially();
-  synchronize();
-  tasks2.run_tasks_serially();
-  synchronize();
-  tasks3.run_tasks_serially();
-  synchronize();
-
-  // Check postconditions
-  for (const int gi : groups) {
-    const auto &patchdata0 = ghext->patchdata.at(0);
-    const auto &leveldata0 = patchdata0.leveldata.at(0);
-    const auto &groupdata0 = *leveldata0.groupdata.at(gi);
-    const nan_handling_t nan_handling = groupdata0.do_checkpoint
-                                            ? nan_handling_t::forbid_nans
-                                            : nan_handling_t::allow_nans;
-    // We always sync all directions.
-    // If there is more than one time level, then we don't sync the
-    // oldest.
-    // TODO: during evolution, sync only one time level
-    const int ntls0 = groupdata0.mfab.size();
-    const int sync_tl0 = ntls0 > 1 ? ntls0 - 1 : ntls0;
-
-    active_levels->loop_serially([&](auto &restrict leveldata) {
-      auto &restrict groupdata = *leveldata.groupdata.at(gi);
-
-      for (int tl = 0; tl < sync_tl0; ++tl) {
-        for (int vi = 0; vi < groupdata.numvars; ++vi) {
-          groupdata.valid.at(tl).at(vi).set_ghosts(true, []() {
-            return "SyncGroupsByDirI after syncing: "
-                   "Mark ghost zones as valid";
-          });
-          if (groupdata.all_faces_have_symmetries_or_boundaries())
-            groupdata.valid.at(tl).at(vi).set_outer(true, []() {
-              return "SyncGroupsByDirI after syncing: "
-                     "Mark outer boundaries as valid";
-            });
-        }
-      } // for tl
-    });
-
-    for (int tl = 0; tl < sync_tl0; ++tl) {
-      for (int vi = 0; vi < groupdata0.numvars; ++vi) {
-        poison_invalid_gf(*active_levels, gi, vi, tl);
-        // TODO: Check after applying multi-patch boundaries
-        if (!have_multipatch_boundaries)
-          check_valid_gf(*active_levels, gi, vi, tl, nan_handling,
-                         []() { return "SyncGroupsByDirI after syncing"; });
-      }
-    } // for tl
-  } // for gi
-
-  if (have_multipatch_boundaries) {
-    std::vector<CCTK_INT> cactusvarinds;
-    for (int group : groups) {
-      const auto &groupdata =
-          *ghext->patchdata.at(0).leveldata.at(0).groupdata.at(group);
-      for (int var = 0; var < groupdata.numvars; ++var)
-        cactusvarinds.push_back(groupdata.firstvarindex + var);
-    }
-    MultiPatch_Interpolate(cctkGH, cactusvarinds.size(), cactusvarinds.data());
-
-    for (const int gi : groups) {
-      const auto &patchdata0 = ghext->patchdata.at(0);
-      const auto &leveldata0 = patchdata0.leveldata.at(0);
-      const auto &groupdata0 = *leveldata0.groupdata.at(gi);
-      const nan_handling_t nan_handling = groupdata0.do_checkpoint
-                                              ? nan_handling_t::forbid_nans
-                                              : nan_handling_t::allow_nans;
-      // We always sync all directions.
-      // If there is more than one time level, then we don't sync the
-      // oldest.
-      // TODO: during evolution, sync only one time level
-      const int ntls0 = groupdata0.mfab.size();
-      const int sync_tl0 = ntls0 > 1 ? ntls0 - 1 : ntls0;
-
-      for (int tl = 0; tl < sync_tl0; ++tl)
-        for (int vi = 0; vi < groupdata0.numvars; ++vi)
-          check_valid_gf(*active_levels, gi, vi, tl, nan_handling,
-                         []() { return "SyncGroupsByDirI after syncing"; });
-
-    } // for gi
-
-  } else {
-    assert(ghext->num_patches() == 1);
-  }
-
-  assert(sync_active);
-
-  return numgroups; // number of groups synchronized
-}
-
-void Reflux(const cGH *cctkGH, int level) {
-  DECLARE_CCTK_PARAMETERS;
-
-  if (!do_reflux)
-    return;
-
-  static Timer timer("Reflux");
-  Interval interval(timer);
-
-  for (const auto &patchdata : ghext->patchdata) {
-    if (level + 1 < int(patchdata.leveldata.size())) {
-      auto &leveldata = patchdata.leveldata.at(level);
-      const auto &fineleveldata = patchdata.leveldata.at(level + 1);
-      for (int gi = 0; gi < int(leveldata.groupdata.size()); ++gi) {
-        const int tl = 0;
-        cGroup group;
-        int ierr = CCTK_GroupData(gi, &group);
-        assert(!ierr);
-
-        if (group.grouptype != CCTK_GF)
-          continue;
-
-        auto &groupdata = *leveldata.groupdata.at(gi);
-        const auto &finegroupdata = *fineleveldata.groupdata.at(gi);
-        const nan_handling_t nan_handling = groupdata.do_checkpoint
-                                                ? nan_handling_t::forbid_nans
-                                                : nan_handling_t::allow_nans;
-
-        // If the group has associated fluxes
-        if (finegroupdata.freg) {
-
-          // Check coarse and fine data and fluxes are valid
-          for (int vi = 0; vi < finegroupdata.numvars; ++vi) {
-            error_if_invalid(finegroupdata, vi, tl, make_valid_int(), []() {
-              return "Reflux before refluxing: Fine level data";
-            });
-            error_if_invalid(groupdata, vi, tl, make_valid_int(), []() {
-              return "Reflux before refluxing: Coarse level data";
-            });
-          }
-          for (int d = 0; d < dim; ++d) {
-            const int flux_gi = finegroupdata.fluxes.at(d);
-            const auto &flux_finegroupdata =
-                *fineleveldata.groupdata.at(flux_gi);
-            const auto &flux_groupdata = *leveldata.groupdata.at(flux_gi);
-            for (int vi = 0; vi < finegroupdata.numvars; ++vi) {
-              error_if_invalid(
-                  flux_finegroupdata, vi, tl, make_valid_int(), [&]() {
-                    std::ostringstream buf;
-                    buf << "Reflux: Fine level flux in direction " << d;
-                    return buf.str();
-                  });
-              error_if_invalid(flux_groupdata, vi, tl, make_valid_int(), [&]() {
-                std::ostringstream buf;
-                buf << "Reflux: Coarse level flux in direction " << d;
-                return buf.str();
-              });
-            }
-          }
-
-          for (int d = 0; d < dim; ++d) {
-            const int flux_gi = finegroupdata.fluxes.at(d);
-            const auto &flux_finegroupdata =
-                *fineleveldata.groupdata.at(flux_gi);
-            const auto &flux_groupdata = *leveldata.groupdata.at(flux_gi);
-            finegroupdata.freg->CrseInit(*flux_groupdata.mfab.at(tl), d, 0, 0,
-                                         flux_groupdata.numvars, -1);
-            finegroupdata.freg->FineAdd(*flux_finegroupdata.mfab.at(tl), d, 0,
-                                        0, flux_finegroupdata.numvars, 1);
-          }
-          const amrex::Geometry &geom = patchdata.amrcore->Geom(level);
-          finegroupdata.freg->Reflux(*groupdata.mfab.at(tl), 1.0, 0, 0,
-                                     groupdata.numvars, geom);
-
-          const active_levels_t active_levels(level, level + 1);
-          for (int vi = 0; vi < finegroupdata.numvars; ++vi)
-            check_valid_gf(active_levels, gi, vi, tl, nan_handling, []() {
-              return "Reflux after refluxing: Fine level data";
-            });
-        }
-      } // for gi
-    } // if level exists
-  } // for patchdata
-}
-
-void Restrict(const cGH *cctkGH, int level, const std::vector<int> &groups) {
-  DECLARE_CCTK_PARAMETERS;
-
-#warning "TODO"
-  assert(do_restrict);
-  if (!do_restrict)
-    return;
-
-  static Timer timer("Restrict");
-  Interval interval(timer);
-
-  const int gi_regrid_error = CCTK_GroupIndex("CarpetXRegrid::regrid_error");
-  assert(gi_regrid_error >= 0);
-
-  for (const auto &patchdata : ghext->patchdata) {
-    const int patch = patchdata.patch;
-    if (level + 1 < int(patchdata.leveldata.size())) {
-      auto &leveldata = patchdata.leveldata.at(level);
-      const auto &fineleveldata = patchdata.leveldata.at(level + 1);
-      const active_levels_t active_levels(level, level + 1, patch, patch + 1);
-      const active_levels_t active_fine_levels(level + 1, level + 2, patch,
-                                               patch + 1);
-
-      for (const int gi : groups) {
-        cGroup group;
-        int ierr = CCTK_GroupData(gi, &group);
-        assert(!ierr);
-
-        assert(group.grouptype == CCTK_GF);
-
-        auto &groupdata = *leveldata.groupdata.at(gi);
-        const auto &finegroupdata = *fineleveldata.groupdata.at(gi);
-        const amrex::IntVect reffact{2, 2, 2};
-        const nan_handling_t nan_handling = groupdata.do_checkpoint
-                                                ? nan_handling_t::forbid_nans
-                                                : nan_handling_t::allow_nans;
-
-        // Don't restrict the regridding error
-        if (gi == gi_regrid_error)
-          continue;
-        // Don't restrict groups that have restriction disabled
-        if (!groupdata.do_restrict)
-          continue;
-
-        // If there is more than one time level, then we don't restrict the
-        // oldest.
-        // TODO: during evolution, restrict only one time level
-        int ntls = groupdata.mfab.size();
-        int restrict_tl = ntls > 1 ? ntls - 1 : ntls;
-        for (int tl = 0; tl < restrict_tl; ++tl) {
-
-          for (int vi = 0; vi < groupdata.numvars; ++vi) {
-
-            // Restriction only uses the interior
-            error_if_invalid(finegroupdata, vi, tl, make_valid_int(), []() {
-              return "Restrict on fine level before restricting";
-            });
-            poison_invalid_gf(active_fine_levels, gi, vi, tl);
-            check_valid_gf(active_fine_levels, gi, vi, tl, nan_handling, []() {
-              return "Restrict on fine level before restricting";
-            });
-            error_if_invalid(groupdata, vi, tl, make_valid_int(), []() {
-              return "Restrict on coarse level before restricting";
-            });
-            poison_invalid_gf(active_levels, gi, vi, tl);
-            check_valid_gf(active_levels, gi, vi, tl, nan_handling, []() {
-              return "Restrict on coarse level before restricting";
-            });
-          }
-
-#if 1
-          {
-            static Timer timer("Restrict::average_down");
-            Interval interval(timer);
-#warning                                                                       \
-    "TODO: Allow different restriction operators, and ensure this is conservative"
-            // rank: 0: vertex, 1: edge, 2: face, 3: volume
-            int rank = 0;
-            for (int d = 0; d < dim; ++d)
-              rank += groupdata.indextype.at(d);
-            switch (rank) {
-            case 0:
-              average_down_nodal(*finegroupdata.mfab.at(tl),
-                                 *groupdata.mfab.at(tl), reffact);
-              break;
-            case 1:
-              average_down_edges(*finegroupdata.mfab.at(tl),
-                                 *groupdata.mfab.at(tl), reffact);
-              break;
-            case 2:
-              average_down_faces(*finegroupdata.mfab.at(tl),
-                                 *groupdata.mfab.at(tl), reffact);
-              break;
-            case 3:
-              average_down(*finegroupdata.mfab.at(tl), *groupdata.mfab.at(tl),
-                           0, groupdata.numvars, reffact);
-              break;
-            default:
-              assert(0);
-            }
-          }
-#endif
-
-          // TODO: Also remember old why_valid for interior?
-          for (int vi = 0; vi < groupdata.numvars; ++vi) {
-            // Should we mark ghosts and maybe outer boundaries as
-            // valid as well?
-            groupdata.valid.at(tl).at(vi).set_invalid(
-                make_valid_outer() | make_valid_ghosts(),
-                []() { return "Restrict"; });
-            poison_invalid_gf(active_levels, gi, vi, tl);
-            check_valid_gf(active_levels, gi, vi, tl, nan_handling, []() {
-              return "Restrict on coarse level after restricting";
-            });
-          }
-
-        } // for tl
-      } // for gi
-    } // if level exists
-  } // for patchdata
-}
-
-void Restrict(const cGH *cctkGH, int level) {
-  const int numgroups = CCTK_NumGroups();
-  std::vector<int> groups;
-  groups.reserve(numgroups);
-  const auto &patchdata0 = ghext->patchdata.at(0);
-  const auto &leveldata0 = patchdata0.leveldata.at(0);
-  for (const auto &groupdataptr : leveldata0.groupdata) {
-    // Restrict only grid functions
-    if (groupdataptr) {
-      auto &restrict groupdata = *groupdataptr;
-      // Restrict only evolved grid functions
-      if (groupdata.do_checkpoint)
-        groups.push_back(groupdata.groupindex);
-    }
-  }
-  Restrict(cctkGH, level, groups);
-}
-
 // storage handling
 namespace {
 int GroupStorageCrease(const cGH *cctkGH, int n_groups, const int *groups,
@@ -2864,57 +2574,64 @@ int GroupStorageCrease(const cGH *cctkGH, int n_groups, const int *groups,
   assert(n_groups >= 0);
   assert(groups);
   assert(requested_tls);
+  assert(ghext);
+  assert(int(ghext->active_timelevels.size()) == CCTK_NumGroups());
+
   for (int n = 0; n < n_groups; ++n) {
     if (groups[n] < 0 or groups[n] >= CCTK_NumGroups()) {
       CCTK_VWARN(CCTK_WARN_ALERT, "Group index %d is illegal", groups[n]);
       return -1;
     }
-    assert(groups[n] >= 0 and groups[n] < CCTK_NumGroups());
     assert(requested_tls[n] >= 0 or requested_tls[n] == -1);
   }
 
-  // sanitize list of requested timelevels
-  std::vector<int> tls(n_groups);
+  int min_num_timelevels = INT_MAX;
   for (int n = 0; n < n_groups; ++n) {
+    const int gid = groups[n];
+    const int declared_tls = CCTK_DeclaredTimeLevelsGI(gid);
     int ntls = requested_tls[n];
-    int const declared_tls = CCTK_DeclaredTimeLevelsGI(groups[n]);
+    if (ntls == -1)
+      ntls = declared_tls;
     if (inc and declared_tls < 2 and ntls > declared_tls) {
       CCTK_VWARN(CCTK_WARN_ALERT,
                  "Attempting to activate %d timelevels for group '%s' which "
                  "only has a single timelevel declared in interface.ccl. "
-                 "Please declared at least 2 timelevels in interface.ccl to "
+                 "Please declare at least 2 timelevels in interface.ccl to "
                  "allow more timelevels to be created at runtime.",
-                 ntls, CCTK_FullGroupName(groups[n]));
+                 ntls, CCTK_FullGroupName(gid));
       ntls = declared_tls;
     }
-    if (ntls == -1) {
+    if (ntls > declared_tls)
       ntls = declared_tls;
+
+    const int previous = ghext->active_timelevels.at(gid);
+    if (status)
+      status[n] = previous;
+
+    // Legacy flesh convention: CCTK_ActiveTimeLevels* routes through
+    // CCTK_GroupStorageIncrease with requested_tls = 0 to query the current
+    // number of active timelevels. Treat this as a pure read.
+    if (inc and requested_tls[n] == 0) {
+      min_num_timelevels = std::min(min_num_timelevels, previous);
+      continue;
     }
-    tls.at(n) = ntls;
+
+    if (!ghext->storage_frozen) {
+      ghext->active_timelevels.at(gid) = ntls;
+    } else if (ntls != previous) {
+      CCTK_VWARN(CCTK_WARN_ALERT,
+                 "Attempting to %s storage for group '%s' from %d to %d "
+                 "timelevels after the STORAGE registry has been frozen; "
+                 "ignoring",
+                 inc ? "increase" : "decrease", CCTK_FullGroupName(gid),
+                 previous, ntls);
+    }
+
+    const int current = ghext->active_timelevels.at(gid);
+    min_num_timelevels = std::min(min_num_timelevels, current);
   }
-
-  // TODO: actually do something
-  int min_num_timelevels = INT_MAX;
-  for (int n = 0; n < n_groups; ++n) {
-    int const gid = groups[n];
-
-    cGroup group;
-    int ierr = CCTK_GroupData(gid, &group);
-    assert(not ierr);
-
-    // Record previous number of allocated time levels
-    if (status) {
-      // Note: This remembers only the last level
-      status[n] = group.numtimelevels;
-    }
-
-    // Record (minimum of) current number of time levels
-    using std::min;
-    min_num_timelevels = min(min_num_timelevels, group.numtimelevels);
-  } // for n
-  if (min_num_timelevels == INT_MAX) {
+  if (min_num_timelevels == INT_MAX)
     min_num_timelevels = 0;
-  }
 
   return min_num_timelevels;
 }
@@ -2932,6 +2649,26 @@ int GroupStorageDecrease(const cGH *cctkGH, int n_groups, const int *groups,
   DECLARE_CCTK_PARAMETERS;
 
   return GroupStorageCrease(cctkGH, n_groups, groups, tls, status, false);
+}
+
+int QueryGroupStorageB(const cGH *cctkGH, int gi, const char *groupname) {
+  assert(cctkGH);
+  assert(ghext);
+  if (gi < 0) {
+    if (!groupname) {
+      CCTK_WARN(CCTK_WARN_ALERT,
+                "QueryGroupStorageB called with negative group index and "
+                "no group name");
+      return -1;
+    }
+    gi = CCTK_GroupIndex(groupname);
+    if (gi < 0) {
+      CCTK_VWARN(CCTK_WARN_ALERT, "Group '%s' not found", groupname);
+      return -1;
+    }
+  }
+  assert(gi < CCTK_NumGroups());
+  return ghext->active_timelevels.at(gi) > 0 ? 1 : 0;
 }
 
 int EnableGroupStorage(const cGH *cctkGH, const char *groupname) {

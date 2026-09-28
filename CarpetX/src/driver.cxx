@@ -1,6 +1,7 @@
 #include "driver.hxx"
 
 #include "boundaries.hxx"
+#include "cf_mask.hxx"
 #include "fillpatch.hxx"
 #include "interp.hxx"
 #include "io.hxx"
@@ -17,6 +18,7 @@
 
 #include <AMReX.H>
 #include <AMReX_BCRec.H>
+#include <AMReX_FillPatchUtil.H>
 #include <AMReX_ParmParse.H>
 
 #include <mpi.h>
@@ -27,7 +29,9 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <iomanip>
 #include <memory>
+#include <optional>
 #include <ostream>
 #include <sstream>
 #include <string>
@@ -362,7 +366,8 @@ bool get_group_restrict_flag(const int gi) {
   char buf[100];
   int iret = Util_TableGetString(tags, sizeof buf, buf, "restrict");
   if (iret == UTIL_ERROR_TABLE_NO_SUCH_KEY) {
-    return true;
+    // Default to checkpoint flag value when not explicitly set
+    return get_group_checkpoint_flag(gi);
   } else if (iret >= 0) {
     std::string str(buf);
     for (auto &c : str)
@@ -375,6 +380,41 @@ bool get_group_restrict_flag(const int gi) {
   } else {
     assert(0);
   }
+}
+
+bool get_group_evolve_flag(const int gi) {
+  int tags = CCTK_GroupTagsTableI(gi);
+  assert(tags >= 0);
+  char buf[100];
+  int iret = Util_TableGetString(tags, sizeof buf, buf, "evolve");
+  if (iret == UTIL_ERROR_TABLE_NO_SUCH_KEY) {
+    // Default to checkpoint flag value when not explicitly set
+    return get_group_checkpoint_flag(gi);
+  } else if (iret >= 0) {
+    std::string str(buf);
+    for (auto &c : str)
+      c = tolower(c);
+    if (str == "yes")
+      return true;
+    if (str == "no")
+      return false;
+    assert(0);
+  } else {
+    assert(0);
+  }
+}
+
+bool get_group_ode_rhs_flag(const int gi) {
+  const int tags = CCTK_GroupTagsTableI(gi);
+  assert(tags >= 0);
+  std::vector<char> rhs(1000);
+  const int iret = Util_TableGetString(tags, rhs.size(), rhs.data(), "rhs");
+  if (iret == UTIL_ERROR_TABLE_NO_SUCH_KEY)
+    return false;
+  if (iret >= 0)
+    return rhs.front() != '\0';
+  assert(0);
+  return false;
 }
 
 std::array<int, dim> get_group_indextype(const int gi) {
@@ -738,7 +778,7 @@ GHExt::PatchData::LevelData::LevelData(const int patch, const int level,
     : patch(patch), level(level) {
   DECLARE_CCTK_PARAMETERS;
 
-  const int timereffact = use_subcycling ? 2 : 1;
+  const int timereffact = ghext->use_subcycling ? 2 : 1;
   if (level == 0) {
     // We are creating the coarsest level
     is_subcycling_level = false; // unused
@@ -747,7 +787,7 @@ GHExt::PatchData::LevelData::LevelData(const int patch, const int level,
   } else {
     // We are creating a new refined level
     auto &coarseleveldata = ghext->patchdata.at(patch).leveldata.at(level - 1);
-    is_subcycling_level = use_subcycling;
+    is_subcycling_level = ghext->use_subcycling;
     iteration = coarseleveldata.iteration;
     delta_iteration = coarseleveldata.delta_iteration / timereffact;
   }
@@ -848,6 +888,8 @@ GHExt::PatchData::LevelData::GroupData::GroupData(
   firstvarindex = CCTK_FirstVarIndexI(gi);
   numvars = group.numvars;
   do_checkpoint = get_group_checkpoint_flag(gi);
+  do_evolve = get_group_evolve_flag(gi);
+  has_ode_rhs = get_group_ode_rhs_flag(gi);
   do_restrict = get_group_restrict_flag(gi);
   indextype = get_group_indextype(gi);
   nghostzones = get_group_nghostzones(gi);
@@ -906,9 +948,11 @@ GHExt::PatchData::LevelData::GroupData::GroupData(
               indextype[0] ? amrex::IndexType::CELL : amrex::IndexType::NODE,
               indextype[1] ? amrex::IndexType::CELL : amrex::IndexType::NODE,
               indextype[2] ? amrex::IndexType::CELL : amrex::IndexType::NODE));
-  mfab.resize(group.numtimelevels);
-  valid.resize(group.numtimelevels);
-  for (int tl = 0; tl < int(mfab.size()); ++tl) {
+  const int ntls = ghext->active_timelevels.at(gi);
+  assert(ntls >= 0 and ntls <= group.numtimelevels);
+  mfab.resize(ntls);
+  valid.resize(ntls);
+  for (int tl = 0; tl < ntls; ++tl) {
     mfab.at(tl) = std::make_unique<amrex::MultiFab>(
         gba, dm, numvars, amrex::IntVect(nghostzones));
     valid.at(tl).resize(numvars, why_valid_t(why));
@@ -926,6 +970,205 @@ GHExt::PatchData::LevelData::GroupData::GroupData(
   } else {
     fluxes.fill(-1);
   }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+void GHExt::PatchData::LevelData::build_cf_mask(
+    const std::array<int, dim> &indextype,
+    const std::array<int, dim> &nghostzones) const {
+  // Nothing to mask at the coarsest level or outside subcycling runs.
+  if (level == 0 || !ghext->use_subcycling)
+    return;
+
+  const int s = (indextype[0] << 2) | (indextype[1] << 1) | indextype[2];
+  if (cf_masks[s])
+    return; // already built (idempotent: warm-up runs every step)
+
+  const amrex::IntVect ng(nghostzones[0], nghostzones[1], nghostzones[2]);
+  const amrex::BoxArray gba = amrex::convert(
+      fab->boxArray(),
+      amrex::IndexType(
+          indextype[0] ? amrex::IndexType::CELL : amrex::IndexType::NODE,
+          indextype[1] ? amrex::IndexType::CELL : amrex::IndexType::NODE,
+          indextype[2] ? amrex::IndexType::CELL : amrex::IndexType::NODE));
+
+  auto mask = std::make_unique<amrex::iMultiFab>(gba, fab->DistributionMap(),
+                                                 /*ncomp=*/1, ng);
+  const auto &geom = ghext->patchdata.at(patch).amrcore->Geom(level);
+  // covered=0  : ghosts filled by same-level FillBoundary (intra-/inter-
+  //              process and periodic-image — see getFB(ngrow, period)
+  //              overlay in AMReX_FabArray.H).
+  // notcovered : coarse-fine prolongation ghosts. Set to cf_ghost (truthy).
+  // physbnd=0  : physical-outer boundary ghosts.
+  // interior=0 : not read by the consumer (loop_device_idx<ghosts>).
+  mask->BuildMask(geom.Domain(), geom.periodicity(),
+                  /*covered=*/0,
+                  /*notcovered=*/cf_ghost,
+                  /*physbnd=*/0,
+                  /*interior=*/0);
+  cf_masks[s] = std::move(mask);
+}
+
+amrex::iMultiFab *GHExt::PatchData::LevelData::get_cf_mask(
+    const std::array<int, dim> &indextype,
+    const std::array<int, dim> &nghostzones) const {
+  // Pure reader: no MFIter, no cache store, so concurrent reads are safe.
+  // The slot must have been warmed single-threaded via build_cf_mask; an
+  // un-warmed centering is a missing warm-up and trips the assert below.
+  if (level == 0 || !ghext->use_subcycling)
+    return nullptr;
+
+  const int s = (indextype[0] << 2) | (indextype[1] << 1) | indextype[2];
+  const amrex::IntVect ng(nghostzones[0], nghostzones[1], nghostzones[2]);
+  // Slot must be warm (build_cf_mask ran single-threaded). Sharing assumption:
+  // all groups of this centering at this level use the same nghostzones; if the
+  // nGrowVect check trips, widen the cache key from `centering` to
+  // `(centering, nghost)` inside build_cf_mask.
+  assert(cf_masks[s] && cf_masks[s]->nGrowVect() == ng);
+  return cf_masks[s].get();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+void GHExt::PatchData::LevelData::build_bands(
+    const GroupData &groupdata) const {
+  // Temporal bands exist only for groups integrated by ODESolvers. The
+  // broader do_evolve flag defaults to the checkpoint flag and includes
+  // persistent non-ODE state.
+  if (!ghext->use_subcycling || !groupdata.has_ode_rhs)
+    return;
+
+  const std::array<int, dim> &indextype = groupdata.indextype;
+  // Sharing assumption (as for cf_masks): all groups of this centering at this
+  // level use the same nghostzones and interpolator, so the band geometry can
+  // be cached per (level, centering).
+  const int s = (indextype[0] << 2) | (indextype[1] << 1) | indextype[2];
+
+  const auto &patchdata = ghext->patchdata.at(patch);
+  const amrex::IntVect ratio{2, 2, 2};
+  const amrex::InterpolaterBoxCoarsener &coarsener =
+      groupdata.interpolator->BoxCoarsener(ratio);
+  const amrex::EB2::IndexSpace *const index_space = nullptr;
+
+  // Current child (level+1) layout the source band must match; empty on the
+  // finest level.
+  amrex::BoxArray current_child_ba;
+  if (level + 1 < int(patchdata.leveldata.size())) {
+    const auto &childleveldata = patchdata.leveldata.at(level + 1);
+    const auto &childgroupdata =
+        *childleveldata.groupdata.at(groupdata.groupindex);
+    current_child_ba = childgroupdata.mfab.at(0)->boxArray();
+  }
+
+  // ---- Band geometry, built once per (level, centering), and rebuilt when
+  // the child layout changes (operator== short-circuits on the shared m_ref,
+  // so this is O(1) on unchanged grids). ----
+  // A non-null source_band_ba[s] marks the geometry as built; the consumer and
+  // source slots are filled together, each possibly holding an empty BoxArray
+  // (level 0 has no consumer band, the finest level has no source band). This
+  // must run after all levels exist so the source band can see its children.
+  if (!source_band_ba[s] || !source_band_child_ba[s] ||
+      *source_band_child_ba[s] != current_child_ba) {
+    // Consumer band == this level's cf-ghost region (fpc.ba_fine_patch w.r.t.
+    // the parent). Empty at level 0.
+    amrex::BoxArray fba;
+    amrex::DistributionMapping fdm;
+    if (level > 0) {
+      const auto &mfab = *groupdata.mfab.at(0);
+      const amrex::IntVect &nghosts = mfab.nGrowVect();
+      const auto &fgeom = patchdata.amrcore->Geom(level);
+      const auto &cgeom = patchdata.amrcore->Geom(level - 1);
+      const amrex::FabArrayBase::FPinfo &fpc = amrex::FabArrayBase::TheFPinfo(
+          mfab, mfab, nghosts, coarsener, fgeom, cgeom, index_space);
+      fba = fpc.ba_fine_patch;
+      fdm = fpc.dm_patch;
+    }
+    consumer_band_ba[s] = std::make_unique<amrex::BoxArray>(fba);
+    consumer_band_dm[s] = std::make_unique<amrex::DistributionMapping>(fdm);
+
+    // Source band == coarse cells under the next-finer level's cf-ghost
+    // footprint (child fpc.ba_crse_patch). Empty when this is the finest level.
+    amrex::BoxArray cba;
+    amrex::DistributionMapping cdm;
+    if (level + 1 < int(patchdata.leveldata.size())) {
+      const auto &childleveldata = patchdata.leveldata.at(level + 1);
+      const auto &childgroupdata =
+          *childleveldata.groupdata.at(groupdata.groupindex);
+      const auto &childmfab = *childgroupdata.mfab.at(0);
+      const amrex::IntVect &childnghosts = childmfab.nGrowVect();
+      const auto &fgeom = patchdata.amrcore->Geom(level + 1);
+      const auto &cgeom = patchdata.amrcore->Geom(level);
+      const amrex::FabArrayBase::FPinfo &fpc =
+          amrex::FabArrayBase::TheFPinfo(childmfab, childmfab, childnghosts,
+                                         coarsener, fgeom, cgeom, index_space);
+      cba = fpc.ba_crse_patch;
+      cdm = fpc.dm_patch;
+    }
+    source_band_ba[s] = std::make_unique<amrex::BoxArray>(cba);
+    source_band_dm[s] = std::make_unique<amrex::DistributionMapping>(cdm);
+    source_band_child_ba[s] =
+        std::make_unique<amrex::BoxArray>(current_child_ba);
+  }
+
+  // ---- Per-group band MultiFab allocation (idempotent, zero ghost) ----
+  const int numvars = groupdata.numvars;
+  for (int stage = 0; stage < ghext->num_rk_stages; ++stage) {
+    if (!groupdata.ks_consumer_band[stage] && !consumer_band_ba[s]->empty())
+      groupdata.ks_consumer_band[stage] = std::make_unique<amrex::MultiFab>(
+          *consumer_band_ba[s], *consumer_band_dm[s], numvars, 0);
+    // Drop a source band whose layout no longer matches the (rebuilt or
+    // emptied) geometry, then (re)allocate below.
+    if (groupdata.ks_source_band[stage] &&
+        groupdata.ks_source_band[stage]->boxArray() != *source_band_ba[s])
+      groupdata.ks_source_band[stage].reset();
+    if (!groupdata.ks_source_band[stage] && !source_band_ba[s]->empty())
+      groupdata.ks_source_band[stage] = std::make_unique<amrex::MultiFab>(
+          *source_band_ba[s], *source_band_dm[s], numvars, 0);
+  }
+
+  // Old-state bands (single snapshot, share the ks band geometry above).
+  if (!groupdata.old_consumer_band && !consumer_band_ba[s]->empty())
+    groupdata.old_consumer_band = std::make_unique<amrex::MultiFab>(
+        *consumer_band_ba[s], *consumer_band_dm[s], numvars, 0);
+  if (groupdata.old_source_band &&
+      groupdata.old_source_band->boxArray() != *source_band_ba[s])
+    groupdata.old_source_band.reset();
+  if (!groupdata.old_source_band && !source_band_ba[s]->empty())
+    groupdata.old_source_band = std::make_unique<amrex::MultiFab>(
+        *source_band_ba[s], *source_band_dm[s], numvars, 0);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+bool all_levels_synchronized() {
+  if (!ghext->use_subcycling)
+    return true;
+  std::optional<rat64> ref;
+  for (const auto &patchdata : ghext->patchdata)
+    for (const auto &leveldata : patchdata.leveldata) {
+      if (!ref)
+        ref = leveldata.iteration;
+      else if (leveldata.iteration != *ref)
+        return false;
+    }
+  return true;
+}
+
+std::string subcycling_band_tag(const band_kind kind, const int stage) {
+  std::ostringstream buf;
+  switch (kind) {
+  case band_kind::ks_consumer:
+    assert(stage >= 0 && stage < max_num_rk_stages);
+    buf << "ksc_s" << std::setw(2) << std::setfill('0') << stage;
+    break;
+  case band_kind::old_consumer:
+    buf << "oldc";
+    break;
+  default:
+    assert(0);
+  }
+  return buf.str();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -967,6 +1210,8 @@ bool GHExt::PatchData::LevelData::GroupData::
 void GHExt::PatchData::LevelData::GroupData::apply_boundary_conditions(
     amrex::MultiFab &mfab) const {
   DECLARE_CCTK_PARAMETERS;
+
+  assert(!this->mfab.empty());
 
   static Timer timer("apply_boundary_conditions");
   Interval interval(timer);
@@ -1123,6 +1368,7 @@ void SetupGlobals() {
     arraygroupdata.firstvarindex = CCTK_FirstVarIndexI(gi);
     arraygroupdata.numvars = group.numvars;
     arraygroupdata.do_checkpoint = get_group_checkpoint_flag(gi);
+    arraygroupdata.do_evolve = get_group_evolve_flag(gi);
     arraygroupdata.do_restrict = get_group_restrict_flag(gi);
 
     CCTK_INT const *const *const sz = CCTK_GroupSizesI(gi);
@@ -1132,7 +1378,7 @@ void SetupGlobals() {
 
     // Set up dynamic data
     arraygroupdata.dimension = group.dim;
-    arraygroupdata.activetimelevels = 1;
+    arraygroupdata.activetimelevels = ghext->active_timelevels.at(gi);
     for (int d = 0; d < group.dim; ++d) {
       arraygroupdata.lsh[d] = *sz[d];
       arraygroupdata.ash[d] = *sz[d];
@@ -1154,12 +1400,14 @@ void SetupGlobals() {
     }
 
     // Allocate data
-    const nan_handling_t nan_handling = arraygroupdata.do_checkpoint
+    const nan_handling_t nan_handling = arraygroupdata.do_evolve
                                             ? nan_handling_t::forbid_nans
                                             : nan_handling_t::allow_nans;
-    arraygroupdata.data.resize(group.numtimelevels);
-    arraygroupdata.valid.resize(group.numtimelevels);
-    for (int tl = 0; tl < int(arraygroupdata.data.size()); ++tl) {
+    const int ntls = ghext->active_timelevels.at(gi);
+    assert(ntls >= 0 and ntls <= group.numtimelevels);
+    arraygroupdata.data.resize(ntls);
+    arraygroupdata.valid.resize(ntls);
+    for (int tl = 0; tl < ntls; ++tl) {
       arraygroupdata.data.at(tl).alloc(
           group.vartype, arraygroupdata.numvars * arraygroupdata.array_size);
       why_valid_t why([]() { return "SetupGlobals"; });
@@ -1225,6 +1473,28 @@ void CactusAmrCore::SetupLevel(const int level, const amrex::BoxArray &ba,
     CCTK_VINFO("SetupLevel patch %d level %d done.", patch, level);
 }
 
+amrex::BoxArray CactusAmrCore::RechopLevel(const int level,
+                                           amrex::BoxArray ba) const {
+  if (level == 0)
+    // Level 0 always covers the full domain: regenerate the canonical
+    // cold-start decomposition (maxSize + optional ChopGrids over the whole
+    // domain). Independent of the checkpoint partition, so it yields larger OR
+    // smaller boxes purely as max_grid_size / NProcs dictate.
+    return MakeBaseGrids();
+
+  // Levels > 0: coalesce the checkpoint union into a (near-)minimal box set
+  // first, so re-chopping can MERGE into larger boxes on scale-down — not just
+  // split into smaller ones — then tile to max_grid_size and load-balance.
+  amrex::BoxList bl = ba.boxList();
+  while (bl.simplify()) // greedily merge abutting boxes to a fixpoint
+    ;
+  ba = amrex::BoxArray(std::move(bl));
+  ba.maxSize(maxGridSize(level)); // tile to current max_grid_size
+  if (refine_grid_layout)         // load-balance to current node count
+    ChopGrids(level, ba, amrex::ParallelDescriptor::NProcs());
+  return ba;
+}
+
 void CactusAmrCore::MakeNewLevelFromScratch(
     int level, amrex::Real time, const amrex::BoxArray &ba,
     const amrex::DistributionMapping &dm) {
@@ -1241,6 +1511,18 @@ void CactusAmrCore::MakeNewLevelFromScratch(
     CCTK_VINFO("MakeNewLevelFromScratch patch %d level %d done.", patch, level);
 }
 
+// How many time levels are transported onto a new/remade level at regrid time
+static int
+regrid_prolongate_tls(const GHExt::PatchData::LevelData::GroupData &groupdata) {
+  const int ntls = groupdata.mfab.size();
+  // Evolved state: all but the oldest time level (ntls == 1: that one),
+  // since CycleTimelevels invalidates the oldest anyway.
+  return groupdata.do_evolve ? (ntls > 1 ? ntls - 1 : ntls)
+         : groupdata.do_checkpoint
+             ? ntls // persistent non-evolved state: all TLs
+             : 0;   // recomputable scratch: nothing
+}
+
 void CactusAmrCore::MakeNewLevelFromCoarse(
     const int level, const amrex::Real time, const amrex::BoxArray &ba,
     const amrex::DistributionMapping &dm) {
@@ -1250,19 +1532,28 @@ void CactusAmrCore::MakeNewLevelFromCoarse(
 #pragma omp critical
     CCTK_VINFO("MakeNewLevelFromCoarse patch %d level %d", patch, level);
 
-  assert(!use_subcycling);
   assert(level > 0);
 
   SetupLevel(level, ba, dm, []() { return "MakeNewLevelFromCoarse"; });
 
   // Prolongate
-  assert(!use_subcycling);
   auto &patchdata = ghext->patchdata.at(patch);
   auto &leveldata = patchdata.leveldata.at(level);
   auto &coarseleveldata = patchdata.leveldata.at(level - 1);
   const active_levels_t active_levels(level, level + 1, patch, patch + 1);
   const active_levels_t active_coarse_levels(level - 1, level, patch,
                                              patch + 1);
+
+  // only allow creation of new levels when the source and target are aligned
+  // in time
+  if (leveldata.iteration != coarseleveldata.iteration) {
+    std::ostringstream msg;
+    msg << "Coarse (rl=" << (level - 1) << ", it=" << coarseleveldata.iteration
+        << ") and fine (rl=" << level << ", it=" << leveldata.iteration
+        << ") grid do not align in time when regridding";
+#pragma omp critical
+    CCTK_VERROR(msg.str().c_str());
+  }
 
   const int num_groups = CCTK_NumGroups();
   for (int gi = 0; gi < num_groups; ++gi) {
@@ -1279,11 +1570,8 @@ void CactusAmrCore::MakeNewLevelFromCoarse(
     amrex::Interpolater *const interpolator = groupdata.interpolator;
 
     const int ntls = groupdata.mfab.size();
-    // We only prolongate the state vector. And if there is more than
-    // one time level, then we don't prolongate the oldest.
-    const int prolongate_tl =
-        groupdata.do_checkpoint ? (ntls > 1 ? ntls - 1 : ntls) : 0;
-    const nan_handling_t nan_handling = groupdata.do_checkpoint
+    const int prolongate_tl = regrid_prolongate_tls(groupdata);
+    const nan_handling_t nan_handling = groupdata.do_evolve
                                             ? nan_handling_t::forbid_nans
                                             : nan_handling_t::allow_nans;
 
@@ -1291,39 +1579,65 @@ void CactusAmrCore::MakeNewLevelFromCoarse(
     for (int tl = 0; tl < ntls; ++tl) {
       why_valid_t why([]() { return "MakeNewLevelFromCoarse"; });
       groupdata.valid.at(tl).resize(groupdata.numvars, why);
-      for (int vi = 0; vi < groupdata.numvars; ++vi)
-        groupdata.valid.at(tl).at(vi).set_all(valid_t(false), []() {
-          return "MakeNewLevelFromCoarse: not prolongated because variable is "
-                 "not evolved";
-        });
+      for (int vi = 0; vi < groupdata.numvars; ++vi) {
+        // Time levels with tl < prolongate_tl are overwritten below after
+        // prolongation; these reasons persist only for the others
+        if (groupdata.do_evolve)
+          groupdata.valid.at(tl).at(vi).set_all(valid_t(false), []() {
+            return "MakeNewLevelFromCoarse: oldest time level is not "
+                   "prolongated at regrid";
+          });
+        else
+          groupdata.valid.at(tl).at(vi).set_all(valid_t(false), []() {
+            return "MakeNewLevelFromCoarse: not prolongated because variable "
+                   "is not evolved";
+          });
+      }
 
       if (tl < prolongate_tl) {
-        // Expect coarse grid data to be valid
-        for (int vi = 0; vi < groupdata.numvars; ++vi) {
-          error_if_invalid(coarsegroupdata, vi, tl, make_valid_all(), []() {
-            return "MakeNewLevelFromCoarse before prolongation";
-          });
-          check_valid_gf(active_coarse_levels, gi, vi, tl, nan_handling, []() {
-            return "MakeNewLevelFromCoarse before prolongation";
-          });
+        bool do_fill = true;
+        if (groupdata.do_evolve) {
+          // Expect coarse grid data to be valid
+          for (int vi = 0; vi < groupdata.numvars; ++vi)
+            error_if_invalid(coarsegroupdata, vi, tl, make_valid_all(), []() {
+              return "MakeNewLevelFromCoarse before prolongation";
+            });
+        } else {
+          // Checkpointed non-evolved state: transport best-effort, only
+          // when the coarse source is fully valid
+          for (int vi = 0; vi < groupdata.numvars; ++vi)
+            do_fill &= coarsegroupdata.valid.at(tl).at(vi).get().valid_all();
         }
-        FillPatch_NewLevel(
-            groupdata, coarsegroupdata, *groupdata.mfab.at(tl),
-            *coarsegroupdata.mfab.at(tl), patchdata.amrcore->Geom(level - 1),
-            patchdata.amrcore->Geom(level), interpolator, groupdata.bcrecs);
-        const auto outer_valid =
-            groupdata.all_faces_have_symmetries_or_boundaries()
-                ? make_valid_outer()
-                : valid_t();
-        for (int vi = 0; vi < groupdata.numvars; ++vi) {
-          groupdata.valid.at(tl).at(vi).set_all(
-              make_valid_int() | make_valid_ghosts() | outer_valid,
-              []() { return "MakeNewLevelFromCoarse after prolongation"; });
-          // This cannot be called because it would access the data
-          // with old metadata
-          // check_valid_gf(active_levels, gi, vi, tl, nan_handling, []() {
-          //   return "MakeNewLevelFromCoarse after prolongation";
-          // });
+        if (do_fill) {
+          for (int vi = 0; vi < groupdata.numvars; ++vi)
+            check_valid_gf(
+                active_coarse_levels, gi, vi, tl, nan_handling,
+                []() { return "MakeNewLevelFromCoarse before prolongation"; });
+          FillPatch_NewLevel(
+              groupdata, coarsegroupdata, *groupdata.mfab.at(tl),
+              *coarsegroupdata.mfab.at(tl), patchdata.amrcore->Geom(level - 1),
+              patchdata.amrcore->Geom(level), interpolator, groupdata.bcrecs);
+          const auto outer_valid =
+              groupdata.all_faces_have_symmetries_or_boundaries()
+                  ? make_valid_outer()
+                  : valid_t();
+          for (int vi = 0; vi < groupdata.numvars; ++vi) {
+            groupdata.valid.at(tl).at(vi).set_all(
+                make_valid_int() | make_valid_ghosts() | outer_valid,
+                []() { return "MakeNewLevelFromCoarse after prolongation"; });
+            // This cannot be called because it would access the data
+            // with old metadata
+            // check_valid_gf(active_levels, gi, vi, tl, nan_handling, []() {
+            //   return "MakeNewLevelFromCoarse after prolongation";
+            // });
+          }
+        } else {
+          // Data already poisoned by SetupLevel
+          for (int vi = 0; vi < groupdata.numvars; ++vi)
+            groupdata.valid.at(tl).at(vi).set_all(valid_t(false), []() {
+              return "MakeNewLevelFromCoarse: not prolongated because source "
+                     "was invalid at regrid time";
+            });
         }
       }
 
@@ -1358,8 +1672,16 @@ void CactusAmrCore::RemakeLevel(const int level, const amrex::Real time,
   const active_levels_t active_coarse_levels(level - 1, level, patch,
                                              patch + 1);
 
-  // Copy or prolongate
-  assert(!use_subcycling);
+  // only allow modfication of levels when the source and target are aligned in
+  // time
+  if (leveldata.iteration != coarseleveldata.iteration) {
+    std::ostringstream msg;
+    msg << "Coarse (rl=" << (level - 1) << ", it=" << coarseleveldata.iteration
+        << ") and fine (rl=" << level << ", it=" << leveldata.iteration
+        << ") grid do not align in time when regridding";
+#pragma omp critical
+    CCTK_VERROR(msg.str().c_str());
+  }
 
   // Check old level
   const int num_groups = CCTK_NumGroups();
@@ -1376,11 +1698,8 @@ void CactusAmrCore::RemakeLevel(const int level, const amrex::Real time,
     assert(coarsegroupdata.numvars == groupdata.numvars);
 
     const int ntls = groupdata.mfab.size();
-    // We only prolongate the state vector. And if there is more than
-    // one time level, then we don't prolongate the oldest.
-    const int prolongate_tl =
-        groupdata.do_checkpoint ? (ntls > 1 ? ntls - 1 : ntls) : 0;
-    const nan_handling_t nan_handling = groupdata.do_checkpoint
+    const int prolongate_tl = regrid_prolongate_tls(groupdata);
+    const nan_handling_t nan_handling = groupdata.do_evolve
                                             ? nan_handling_t::forbid_nans
                                             : nan_handling_t::allow_nans;
 
@@ -1388,7 +1707,9 @@ void CactusAmrCore::RemakeLevel(const int level, const amrex::Real time,
       for (int vi = 0; vi < groupdata.numvars; ++vi) {
         poison_invalid_gf(active_levels, gi, vi, tl);
 
-        if (tl < prolongate_tl) {
+        // Checkpointed non-evolved groups are transported best-effort;
+        // only evolved groups require valid sources here
+        if (groupdata.do_evolve && tl < prolongate_tl) {
           error_if_invalid(coarsegroupdata, vi, tl, make_valid_all(),
                            []() { return "RemakeLevel before prolongation"; });
           error_if_invalid(groupdata, vi, tl, make_valid_all(),
@@ -1440,29 +1761,45 @@ void CactusAmrCore::RemakeLevel(const int level, const amrex::Real time,
                                  : valid_t();
     assert(outer_valid == make_valid_outer());
 
-    const nan_handling_t nan_handling = groupdata.do_checkpoint
+    const nan_handling_t nan_handling = groupdata.do_evolve
                                             ? nan_handling_t::forbid_nans
                                             : nan_handling_t::allow_nans;
 
     const int ntls = groupdata.mfab.size();
-    // We only prolongate the state vector. And if there is more than
-    // one time level, then we don't prolongate the oldest.
-    const int prolongate_tl =
-        groupdata.do_checkpoint ? (ntls > 1 ? ntls - 1 : ntls) : 0;
+    const int prolongate_tl = regrid_prolongate_tls(groupdata);
 
     for (int tl = 0; tl < ntls; ++tl) {
       if (tl < prolongate_tl) {
-        // Copy from same level and/or prolongate from next coarser level
-        FillPatch_RemakeLevel(
-            groupdata, coarsegroupdata, *groupdata.mfab.at(tl),
-            *coarsegroupdata.mfab.at(tl), *oldgroupdata.mfab.at(tl),
-            patchdata.amrcore->Geom(level - 1), patchdata.amrcore->Geom(level),
-            interpolator, groupdata.bcrecs);
+        // Checkpointed non-evolved state: transport best-effort, only when
+        // both the coarse and the old fine sources are fully valid
+        // (oldgroupdata.valid still carries the pre-swap flags)
+        bool do_fill = true;
+        if (!groupdata.do_evolve)
+          for (int vi = 0; vi < groupdata.numvars; ++vi)
+            do_fill &= coarsegroupdata.valid.at(tl).at(vi).get().valid_all() &&
+                       oldgroupdata.valid.at(tl).at(vi).get().valid_all();
 
-        for (int vi = 0; vi < groupdata.numvars; ++vi)
-          groupdata.valid.at(tl).at(vi) =
-              why_valid_t(make_valid_int() | make_valid_ghosts() | outer_valid,
-                          []() { return "RemakeLevel after prolongation"; });
+        if (do_fill) {
+          // Copy from same level and/or prolongate from next coarser level
+          FillPatch_RemakeLevel(
+              groupdata, coarsegroupdata, *groupdata.mfab.at(tl),
+              *coarsegroupdata.mfab.at(tl), *oldgroupdata.mfab.at(tl),
+              patchdata.amrcore->Geom(level - 1),
+              patchdata.amrcore->Geom(level), interpolator, groupdata.bcrecs);
+
+          for (int vi = 0; vi < groupdata.numvars; ++vi)
+            groupdata.valid.at(tl).at(vi) = why_valid_t(
+                make_valid_int() | make_valid_ghosts() | outer_valid,
+                []() { return "RemakeLevel after prolongation"; });
+        } else {
+          // Leave the constructor-default invalid state; the data is
+          // poisoned below
+          for (int vi = 0; vi < groupdata.numvars; ++vi)
+            groupdata.valid.at(tl).at(vi).set_all(valid_t(false), []() {
+              return "RemakeLevel: not prolongated because source was "
+                     "invalid at regrid time";
+            });
+        }
       }
 
       for (int vi = 0; vi < groupdata.numvars; ++vi) {
@@ -1653,8 +1990,12 @@ YAML::Emitter &operator<<(YAML::Emitter &yaml,
   yaml << YAML::EndSeq;
   yaml << YAML::Key << "do_checkpoint" << YAML::Value
        << commongroupdata.do_checkpoint;
+  yaml << YAML::Key << "do_evolve" << YAML::Value << commongroupdata.do_evolve;
   yaml << YAML::Key << "do_restrict" << YAML::Value
        << commongroupdata.do_restrict;
+  yaml << YAML::Key << "active_timelevels" << YAML::Value
+       << (ghext ? ghext->active_timelevels.at(commongroupdata.groupindex)
+                 : -1);
   yaml << YAML::Key << "valid" << YAML::Value << commongroupdata.valid;
   yaml << YAML::EndMap;
   return yaml;
@@ -1869,8 +2210,12 @@ extern "C" int CarpetX_Startup() {
   CCTK_OverloadDisableGroupStorage(DisableGroupStorage);
   CCTK_OverloadGroupStorageIncrease(GroupStorageIncrease);
   CCTK_OverloadGroupStorageDecrease(GroupStorageDecrease);
+  CCTK_OverloadQueryGroupStorageB(QueryGroupStorageB);
 
-  CCTK_OverloadSyncGroupsByDirI(SyncGroupsByDirI);
+  if (use_subcycling)
+    CCTK_OverloadSyncGroupsByDirI(SyncGroupsByDirISubcycling);
+  else
+    CCTK_OverloadSyncGroupsByDirI(SyncGroupsByDirI);
 
   CCTK_OverloadInterpGridArrays(CarpetX_InterpGridArrays);
   CCTK_OverloadArrayGroupSizeB(ArrayGroupSizeB);
@@ -1977,8 +2322,19 @@ void *SetupGH(tFleshConfig *fc, int convLevel, cGH *restrict cctkGH) {
     free(arg);
   args.clear();
 
+  if (CCTK_IsFunctionAliased("MultiPatch_Setup")) {
+    const int ierr = MultiPatch_Setup();
+    assert(!ierr);
+  }
+
   // Create grid structure
   ghext = std::make_unique<GHExt>();
+
+  // Initialize the STORAGE registry. It is populated from schedule.ccl by
+  // CCTKi_ScheduleGHInit (which calls back into our GroupStorageIncrease
+  // overload) and frozen before the first allocation pass.
+  ghext->active_timelevels.assign(CCTK_NumGroups(), 0);
+  ghext->storage_frozen = false;
 
   return ghext.get();
 }
@@ -2003,6 +2359,9 @@ int InitGH(cGH *restrict cctkGH) {
   // Set up all patches
   for (int patch = 0; patch < num_patches; ++patch)
     ghext->patchdata.emplace_back(patch);
+
+  // Set up use_subcycling
+  ghext->use_subcycling = use_subcycling;
 
   return 0; // unused
 }
