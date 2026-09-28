@@ -1,0 +1,35 @@
+# Interface definition for thorn TestSubcyclingMC2
+
+IMPLEMENTS: TestSubcyclingMC2
+
+INHERITS: BoxInBox
+
+USES INCLUDE HEADER: loop_device.hxx
+USES INCLUDE HEADER: vect.hxx
+USES INCLUDE HEADER: vec.hxx
+USES INCLUDE HEADER: mat.hxx
+
+USES INCLUDE HEADER: derivs.hxx
+
+
+
+CCTK_REAL state TYPE=gf TAGS='rhs="rhs" dependents="error"'
+{
+  u
+  rho
+} "Scalar wave state vector"
+
+CCTK_REAL rhs TYPE=gf TAGS='checkpoint="no"'
+{
+  u_rhs
+  rho_rhs
+} "RHS of scalar wave state vector"
+
+CCTK_REAL error TYPE=gf TAGS='checkpoint="no"'
+{
+  u_err
+  rho_err
+} "Error in scalar wave state vector"
+
+
+

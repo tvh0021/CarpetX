@@ -716,6 +716,7 @@ CarpetX/PoissonX
 CarpetX/SIMDWaveToyX
 CarpetX/SpacetimeWaveToyX
 CarpetX/StaggeredWaveToyX
+CarpetX/Subcycling
 CarpetX/TestArrayGroup
 CarpetX/TestBoundaries
 CarpetX/TestBoxInBox
@@ -727,6 +728,11 @@ CarpetX/TestODESolvers
 CarpetX/TestODESolvers2
 CarpetX/TestOutput
 CarpetX/TestProlongate
+CarpetX/TestStorageKeyword
+CarpetX/TestSubcycleStepping
+CarpetX/TestSubcyclingMC
+CarpetX/TestSubcyclingMC2
+CarpetX/TestSubcyclingProlong
 CarpetX/TestSymmetries
 CarpetX/TmunuBaseX
 CarpetX/VGFWaveToyX

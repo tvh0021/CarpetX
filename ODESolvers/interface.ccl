@@ -3,6 +3,7 @@
 IMPLEMENTS: ODESolvers
 
 USES INCLUDE HEADER: div.hxx
+USES INCLUDE HEADER: subcycling.hxx
 
 
 
@@ -10,6 +11,9 @@ void FUNCTION CallScheduleGroup(
   CCTK_POINTER IN cctkGH,
   CCTK_STRING IN groupname)
 REQUIRES FUNCTION CallScheduleGroup
+
+CCTK_REAL FUNCTION ODESolvers_GetStepDeltaTime()
+PROVIDES FUNCTION ODESolvers_GetStepDeltaTime WITH ODESolvers_ProvideStepDeltaTime LANGUAGE C
 
 # these are *always* 0 (false) so that the groups do not execute
 # TODO: this does not handle "IMEX122" yet

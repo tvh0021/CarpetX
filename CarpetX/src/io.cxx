@@ -82,6 +82,26 @@ std::string get_simulation_name() {
     name = name.substr(0, last_dot);
   return name;
 }
+
+void check_silo_no_multi_tl(const std::vector<bool> &group_mask,
+                            const char *operation) {
+  for (int gi = 0; gi < CCTK_NumGroups(); ++gi) {
+    if (!group_mask.at(gi))
+      continue;
+    const GHExt::GlobalData &globaldata = ghext->globaldata;
+    if (globaldata.arraygroupdata.at(gi))
+      continue;
+    const int patch = 0;
+    const int level = 0;
+    const auto &leveldata = ghext->patchdata.at(patch).leveldata.at(level);
+    const auto *gd = leveldata.groupdata.at(gi).get();
+    if (gd && gd->mfab.size() > 1)
+      CCTK_VERROR("Silo %s does not support groups with ntls > 1 "
+                  "(group \"%s\" has %zu time levels). "
+                  "Use \"openpmd\" instead.",
+                  operation, CCTK_FullGroupName(gi), gd->mfab.size());
+  }
+}
 } // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -178,7 +198,8 @@ void RecoverGH(const cGH *restrict cctkGH) {
       const GHExt::GlobalData &globaldata = ghext->globaldata;
       if (globaldata.arraygroupdata.at(gi)) {
         // grid array
-        enabled.at(gi) = globaldata.arraygroupdata.at(gi)->do_checkpoint;
+        enabled.at(gi) = globaldata.arraygroupdata.at(gi)->do_checkpoint &&
+                         !globaldata.arraygroupdata.at(gi)->data.empty();
       } else {
         // grid function
         const int patch = 0;
@@ -186,16 +207,34 @@ void RecoverGH(const cGH *restrict cctkGH) {
         const GHExt::PatchData::LevelData &leveldata =
             ghext->patchdata.at(patch).leveldata.at(level);
         assert(leveldata.groupdata.at(gi));
-        enabled.at(gi) = leveldata.groupdata.at(gi)->do_checkpoint;
+        enabled.at(gi) = leveldata.groupdata.at(gi)->do_checkpoint &&
+                         !leveldata.groupdata.at(gi)->mfab.empty();
       }
     }
     return enabled;
   }();
 
+  // Rebuild the consumer-band geometry (deterministic, not serialized) so the
+  // band read below has somewhere to land. All levels exist here, so source
+  // geometry (reads level+1) is valid; build_bands is a no-op for non-evolved
+  // groups.
+  if (ghext->use_subcycling) {
+    for (const auto &patchdata : ghext->patchdata)
+      for (const auto &leveldata : patchdata.leveldata)
+        for (int gi = 0; gi < CCTK_NumGroups(); ++gi) {
+          if (CCTK_GroupTypeI(gi) != CCTK_GF)
+            continue;
+          const auto *const gd = leveldata.groupdata.at(gi).get();
+          if (gd)
+            leveldata.build_bands(*gd);
+        }
+  }
+
   if (CCTK_EQUALS(recover_method, "openpmd")) {
 
 #ifdef HAVE_CAPABILITY_openPMD_api
-    InputOpenPMD(cctkGH, group_enabled, recover_dir, recover_file);
+    InputOpenPMD(cctkGH, group_enabled, recover_dir, recover_file,
+                 TimeLevelMode::All);
 #else
     CCTK_VERROR(
         "CarpetX::recover_method is set to \"openpmd\", but openPMD_api "
@@ -205,6 +244,7 @@ void RecoverGH(const cGH *restrict cctkGH) {
   } else if (CCTK_EQUALS(recover_method, "silo")) {
 
 #ifdef HAVE_CAPABILITY_Silo
+    check_silo_no_multi_tl(group_enabled, "recovery");
     InputSilo(cctkGH, group_enabled, recover_dir, recover_file);
 #else
     CCTK_VERROR("CarpetX::recover_method is set to \"silo\", but Silo "
@@ -508,7 +548,7 @@ int OutputGH(const cGH *restrict cctkGH) {
   Interval interval(timer);
 
   const bool is_root = CCTK_MyProc(nullptr) == 0;
-  if (is_root)
+  if (is_root && verbose)
     CCTK_VINFO("OutputGH: iteration %d, time %f, run time %d s", cctk_iteration,
                double(cctk_time), CCTK_RunTime());
 
@@ -595,7 +635,7 @@ int OutputGH(const cGH *restrict cctkGH) {
   // Describe all output files
   OutputMeta(cctkGH);
 
-  if (is_root)
+  if (is_root && verbose)
     CCTK_VINFO("OutputGH done.");
 
   // TODO: This should be the number of variables output
@@ -636,7 +676,8 @@ void Checkpoint(const cGH *const restrict cctkGH) {
         const GHExt::GlobalData &globaldata = ghext->globaldata;
         if (globaldata.arraygroupdata.at(gi)) {
           // grid array
-          enabled.at(gi) = globaldata.arraygroupdata.at(gi)->do_checkpoint;
+          enabled.at(gi) = globaldata.arraygroupdata.at(gi)->do_checkpoint &&
+                           !globaldata.arraygroupdata.at(gi)->data.empty();
         } else {
           // grid function
           const int patch = 0;
@@ -645,12 +686,14 @@ void Checkpoint(const cGH *const restrict cctkGH) {
           const GHExt::PatchData::LevelData &leveldata =
               patchdata.leveldata.at(level);
           assert(leveldata.groupdata.at(gi));
-          enabled.at(gi) = leveldata.groupdata.at(gi)->do_checkpoint;
+          enabled.at(gi) = leveldata.groupdata.at(gi)->do_checkpoint &&
+                           !leveldata.groupdata.at(gi)->mfab.empty();
         }
       }
       return enabled;
     }();
-    OutputOpenPMD(cctkGH, checkpoint_group, checkpoint_dir, checkpoint_file);
+    OutputOpenPMD(cctkGH, checkpoint_group, checkpoint_dir, checkpoint_file,
+                  TimeLevelMode::All);
 #else
     // TODO: Check this at paramcheck
     CCTK_VERROR(
@@ -667,7 +710,8 @@ void Checkpoint(const cGH *const restrict cctkGH) {
         const GHExt::GlobalData &globaldata = ghext->globaldata;
         if (globaldata.arraygroupdata.at(gi)) {
           // grid array
-          enabled.at(gi) = globaldata.arraygroupdata.at(gi)->do_checkpoint;
+          enabled.at(gi) = globaldata.arraygroupdata.at(gi)->do_checkpoint &&
+                           !globaldata.arraygroupdata.at(gi)->data.empty();
         } else {
           // grid function
           const int patch = 0;
@@ -676,11 +720,13 @@ void Checkpoint(const cGH *const restrict cctkGH) {
           const GHExt::PatchData::LevelData &leveldata =
               patchdata.leveldata.at(level);
           assert(leveldata.groupdata.at(gi));
-          enabled.at(gi) = leveldata.groupdata.at(gi)->do_checkpoint;
+          enabled.at(gi) = leveldata.groupdata.at(gi)->do_checkpoint &&
+                           !leveldata.groupdata.at(gi)->mfab.empty();
         }
       }
       return enabled;
     }();
+    check_silo_no_multi_tl(checkpoint_group, "checkpoint");
     OutputSilo(cctkGH, checkpoint_group, checkpoint_dir, checkpoint_file);
 #else
     // TODO: Check this at paramcheck

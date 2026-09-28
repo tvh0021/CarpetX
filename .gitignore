@@ -1,2 +1,5 @@
+.tasks
+
 *.pyc
 .vscode
+tags
