@@ -226,15 +226,17 @@ extern "C" void ODESolvers_Solve(CCTK_ARGUMENTS) {
             calcimplicitrhs(stage + 1);
             gks.push_back(copy_state(rhs, make_valid_int()));
           } else {
-            const auto base = copy_state(var, make_valid_int());
+            // Copies of var share var's validity bookkeeping. Copy everywhere
+            // so the following RHS call still sees var valid after PostStep.
+            const auto base = copy_state(var, make_valid_all());
             calcimplicitstep(stage + 1, diag * dt);
             CallScheduleGroup(cctkGH, "ODESolvers_PostStep");
 
-            auto g = copy_state(var, make_valid_int());
+            auto g = copy_state(var, make_valid_all());
             statecomp_t::lincomb(
                 g, 0.0,
                 vector<CCTK_REAL>{1.0 / (diag * dt), -1.0 / (diag * dt)},
-                vector<const statecomp_t *>{&var, &base}, make_valid_int());
+                vector<const statecomp_t *>{&var, &base}, make_valid_all());
             gks.push_back(std::move(g));
           }
 

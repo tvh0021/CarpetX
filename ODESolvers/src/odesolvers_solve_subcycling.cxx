@@ -389,21 +389,21 @@ extern "C" void ODESolvers_Solve_Subcycling(CCTK_ARGUMENTS) {
           statecomp_t g;
           if (diag == 0) {
             calcimplicitrhs(stage + 1);
-            g = var.copy(make_valid_int());
-            statecomp_t::lincomb(g, 0.0, vector<CCTK_REAL>{1.0},
-                                 vector<const statecomp_t *>{&rhs},
-                                 make_valid_int());
+            // Copies of var share var's validity bookkeeping, so copy rhs
+            // here and copy var everywhere below to keep var valid for the
+            // following RHS call.
+            g = rhs.copy(make_valid_int());
           } else {
-            const auto base = var.copy(make_valid_int());
+            const auto base = var.copy(make_valid_all());
             calcimplicitstep(stage + 1, diag * dt);
             calcys_rmbnd(stage + 1);
             calcpoststep();
 
-            g = var.copy(make_valid_int());
+            g = var.copy(make_valid_all());
             statecomp_t::lincomb(
                 g, 0.0,
                 vector<CCTK_REAL>{1.0 / (diag * dt), -1.0 / (diag * dt)},
-                vector<const statecomp_t *>{&var, &base}, make_valid_int());
+                vector<const statecomp_t *>{&var, &base}, make_valid_all());
           }
 
           calcrhs(stage + 1);
