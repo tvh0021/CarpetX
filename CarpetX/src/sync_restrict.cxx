@@ -1017,6 +1017,13 @@ void RestrictNoPoison(const cGH *cctkGH, int level, const std::vector<int> &grou
   Restrict_impl(cctkGH, level, groups, /*do_validity_tracking=*/false);
 }
 
+void RestrictNoPoison(const cGH *cctkGH, int min_level, int max_level,
+                      const std::vector<int> &groups) {
+  // Level pair (level, level + 1), both inside [min_level, max_level)
+  for (int level = max_level - 2; level >= min_level; --level)
+    RestrictNoPoison(cctkGH, level, groups);
+}
+
 void Restrict(const cGH *cctkGH, int level) {
   const std::vector<int> groups = collect_restrictable_groups();
   if (ghext->use_subcycling) {
