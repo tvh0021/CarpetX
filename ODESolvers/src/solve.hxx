@@ -5,6 +5,7 @@
 #include "../../CarpetX/src/driver.hxx"
 #include "../../CarpetX/src/schedule.hxx"
 #include "../../CarpetX/src/timer.hxx"
+#include "imex_tableaux.hxx"
 
 #include <cctk.h>
 #include <cctk_Parameters.h>

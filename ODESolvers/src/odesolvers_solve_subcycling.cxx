@@ -98,8 +98,12 @@ extern "C" void ODESolvers_Solve_Subcycling(CCTK_ARGUMENTS) {
   DECLARE_CCTK_PARAMETERS;
 
   static bool did_output = false;
-  if (verbose || !did_output)
+  if (verbose || !did_output) {
     CCTK_VINFO("Integrator is %s", method);
+    if (CCTK_EQUALS(method, "IMEX32L"))
+      CCTK_INFO("IMEX32L uses corrected Pareschi-Russo IMEX-SSP3(3,3,2) "
+                "with distinct partition times, not the former CK tableau");
+  }
   did_output = true;
 
   static Timer timer("ODESolvers::Solve");
@@ -333,14 +337,14 @@ extern "C" void ODESolvers_Solve_Subcycling(CCTK_ARGUMENTS) {
     synchronize();
   };
   const auto run_imex =
-      [&](const vector<CCTK_REAL> &cs, const vector<vector<CCTK_REAL> > &a_exp,
-          const vector<vector<CCTK_REAL> > &a_imp,
-          const vector<CCTK_REAL> &b_exp, const vector<CCTK_REAL> &b_imp) {
-        const int nstages = cs.size();
-        assert(int(a_exp.size()) == nstages);
-        assert(int(a_imp.size()) == nstages);
-        assert(int(b_exp.size()) == nstages);
-        assert(int(b_imp.size()) == nstages);
+      [&](const imex_tableau_t &tableau) {
+        const int nstages = tableau.nstages;
+        const auto &a_exp = tableau.a_exp;
+        const auto &a_imp = tableau.a_imp;
+        const auto &b_exp = tableau.b_exp;
+        const auto &b_imp = tableau.b_imp;
+        // The band machinery is sized for num_rk_stages stages
+        assert(nstages == ghext->num_rk_stages);
 
         const auto old = var.copy(make_valid_all());
         vector<statecomp_t> fks;
@@ -374,13 +378,20 @@ extern "C" void ODESolvers_Solve_Subcycling(CCTK_ARGUMENTS) {
           var.check_valid(make_valid_int(),
                           "ODESolvers after defining IMEX stage base");
           mark_invalid(dep_groups);
-          *const_cast<CCTK_REAL *>(&cctkGH->cctk_time) =
-              old_time + cs.at(stage) * dt;
         };
 
         for (int stage = 0; stage < nstages; ++stage) {
-          if (stage > 0) {
+          // The implicit and explicit partitions have their own stage
+          // abscissae; each is evaluated at its own time. The refinement
+          // boundary is still filled from the stage-indexed dense output of
+          // the parent's stored stages.
+          const CCTK_REAL c_imp = tableau.c_imp.at(stage);
+          const CCTK_REAL c_exp = tableau.c_exp.at(stage);
+          if (stage > 0)
             define_stage_base(stage);
+          *const_cast<CCTK_REAL *>(&cctkGH->cctk_time) = old_time + c_imp * dt;
+          // A type-A tableau (c_imp[0] != 0) also solves at its first stage.
+          if (stage > 0 || c_imp != 0) {
             calcys_rmbnd(stage + 1);
             calcpoststep();
           }
@@ -396,14 +407,26 @@ extern "C" void ODESolvers_Solve_Subcycling(CCTK_ARGUMENTS) {
           } else {
             const auto base = var.copy(make_valid_all());
             calcimplicitstep(stage + 1, diag * dt);
+
+            // The effective implicit operator is the diagonal solve itself.
+            // Numerical projections performed by PostStep must not enter the
+            // additive Runge-Kutta tableau, so extract the increment before
+            // PostStep, into rhs (not into a copy of var, whose validity
+            // would be overwritten with interior-only).
+            statecomp_t::lincomb(
+                rhs, 0.0,
+                vector<CCTK_REAL>{1.0 / (diag * dt), -1.0 / (diag * dt)},
+                vector<const statecomp_t *>{&var, &base}, make_valid_int());
+            rhs.check_valid(make_valid_int(),
+                            "ODESolvers effective implicit RHS");
+            g = rhs.copy(make_valid_int());
+          }
+
+          // The explicit operator need not have the implicit stage's time.
+          *const_cast<CCTK_REAL *>(&cctkGH->cctk_time) = old_time + c_exp * dt;
+          if (diag != 0 || c_exp != c_imp) {
             calcys_rmbnd(stage + 1);
             calcpoststep();
-
-            g = var.copy(make_valid_all());
-            statecomp_t::lincomb(
-                g, 0.0,
-                vector<CCTK_REAL>{1.0 / (diag * dt), -1.0 / (diag * dt)},
-                vector<const statecomp_t *>{&var, &base}, make_valid_all());
           }
 
           calcrhs(stage + 1);
@@ -554,45 +577,16 @@ extern "C" void ODESolvers_Solve_Subcycling(CCTK_ARGUMENTS) {
     calcpoststep();
 
   } else if (CCTK_EQUALS(method, "IMEX42L")) {
-
-    const vector<CCTK_REAL> c{0, CCTK_REAL(1) / 2, CCTK_REAL(1) / 2, 1};
-    const vector<vector<CCTK_REAL> > a_exp{
-        {0, 0, 0, 0},
-        {CCTK_REAL(1) / 2, 0, 0, 0},
-        {0, CCTK_REAL(1) / 2, 0, 0},
-        {0, 0, 1, 0},
-    };
-    const vector<vector<CCTK_REAL> > a_imp{
-        {0, 0, 0, 0},
-        {CCTK_REAL(1) / 4, CCTK_REAL(1) / 4, 0, 0},
-        {0, CCTK_REAL(1) / 6, CCTK_REAL(1) / 3, 0},
-        {CCTK_REAL(1) / 6, CCTK_REAL(1) / 3, CCTK_REAL(1) / 3,
-         CCTK_REAL(1) / 6},
-    };
-    const vector<CCTK_REAL> b{CCTK_REAL(1) / 6, CCTK_REAL(1) / 3,
-                             CCTK_REAL(1) / 3, CCTK_REAL(1) / 6};
-    run_imex(c, a_exp, a_imp, b, b);
+    run_imex(imex42l);
 
   } else if (CCTK_EQUALS(method, "IMEX32L")) {
-
     assert(ghext->num_rk_stages == 3);
-    const vector<CCTK_REAL> c{0, 1, CCTK_REAL(1) / 2};
-    const vector<vector<CCTK_REAL> > a_exp{
-        {0, 0, 0},
-        {1, 0, 0},
-        {CCTK_REAL(1) / 4, CCTK_REAL(1) / 4, 0},
-    };
-    const vector<vector<CCTK_REAL> > a_imp{
-        {0, 0, 0},
-        {CCTK_REAL(1) / 2, CCTK_REAL(1) / 2, 0},
-        {CCTK_REAL(1) / 6, CCTK_REAL(1) / 6, CCTK_REAL(2) / 3},
-    };
-    const vector<CCTK_REAL> b{CCTK_REAL(1) / 6, CCTK_REAL(1) / 6,
-                             CCTK_REAL(2) / 3};
-    run_imex(c, a_exp, a_imp, b, b);
+    run_imex(imex32l);
 
   } else {
-    assert(0);
+    CCTK_VERROR("ODESolvers::method = \"%s\" is not supported with "
+                "Driver::use_subcycling",
+                method);
   }
 
   {
