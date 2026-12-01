@@ -862,10 +862,14 @@ void Reflux(const cGH *cctkGH, int level) {
             const auto &flux_finegroupdata =
                 *fineleveldata.groupdata.at(flux_gi);
             const auto &flux_groupdata = *leveldata.groupdata.at(flux_gi);
+            // Only the leading groupdata.numvars flux components belong to
+            // the state; extra flux components are ignored.
+            assert(flux_groupdata.numvars >= groupdata.numvars);
+            assert(flux_finegroupdata.numvars >= finegroupdata.numvars);
             finegroupdata.freg->CrseInit(*flux_groupdata.mfab.at(tl), d, 0, 0,
-                                         flux_groupdata.numvars, -1);
+                                         groupdata.numvars, -1);
             finegroupdata.freg->FineAdd(*flux_finegroupdata.mfab.at(tl), d, 0,
-                                        0, flux_finegroupdata.numvars, 1);
+                                        0, finegroupdata.numvars, 1);
           }
           const amrex::Geometry &geom = patchdata.amrcore->Geom(level);
           finegroupdata.freg->Reflux(*groupdata.mfab.at(tl), 1.0, 0, 0,

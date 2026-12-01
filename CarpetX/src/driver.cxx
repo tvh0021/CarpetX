@@ -836,7 +836,9 @@ GHExt::PatchData::LevelData::LevelData(const int patch, const int level,
         std::array<int, dim> flux_indextype{1, 1, 1};
         flux_indextype[d] = 0;
         assert(flux_groupdata.indextype == flux_indextype);
-        assert(flux_groupdata.numvars == groupdata.numvars);
+        // Flux groups may carry more components than the state; only the leading
+        // groupdata.numvars components feed the flux register.
+        assert(flux_groupdata.numvars >= groupdata.numvars);
       }
     }
   }
