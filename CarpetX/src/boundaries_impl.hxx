@@ -308,7 +308,8 @@ void BoundaryCondition::apply_on_face_symbcxyz(
 #ifdef CCTK_DEBUG
           dmin = dmin, dmax = dmax,
 #endif
-          xmin = xmin, dx = dx, layout = layout, destptr = destptr1,
+          imin = imin, imax = imax, xmin = xmin, dx = dx, layout = layout,
+          destptr = destptr1,
           //
           cmin, cmax, dirichlet_values, neumann_source,
           linear_extrapolation_source, robin_source, robin_values,
@@ -323,10 +324,6 @@ void BoundaryCondition::apply_on_face_symbcxyz(
       // `src` is the point at which we are looking to determine
       // the boundary value
       Arith::vect<int, dim> src = dst;
-      // `delta` (if nonzero) describes a second point at which
-      // we are looking, so that we can calculate a gradient for
-      // the boundary value
-      Arith::vect<int, dim> delta{0, 0, 0};
       for (int d = 0; d < dim; ++d) {
         if (boundaries[d] == boundary_t::dirichlet) {
           // do nothing
@@ -337,7 +334,6 @@ void BoundaryCondition::apply_on_face_symbcxyz(
           //          f(0) = 2 f(h) - f(2h)
           // f(0) is the boundary point
           src[d] = linear_extrapolation_source[d];
-          delta[d] = -inormal[d];
         } else if (boundaries[d] == boundary_t::neumann) {
           // Same value:
           //   f(0) = f(h)
@@ -407,10 +403,22 @@ void BoundaryCondition::apply_on_face_symbcxyz(
             }
           }
           if constexpr (any(boundaries == boundary_t::linear_extrapolation)) {
-            // Calculate gradient
-            const CCTK_REAL grad = val - var(src + delta);
-            using std::sqrt;
-            val += sqrt(sum(pow2(dst - src)) / sum(pow2(delta))) * grad;
+            // Extrapolate independently along each linear-extrapolation axis so
+            // affine fields remain exact in faces, edges, and corners.
+            const CCTK_REAL val0 = var(src);
+            for (int d = 0; d < dim; ++d) {
+              if (boundaries[d] == boundary_t::linear_extrapolation) {
+                Arith::vect<int, dim> src1 = src;
+                src1[d] -= inormal[d];
+                if (src1[d] >= imin[d] && src1[d] < imax[d]) {
+#ifdef CCTK_DEBUG
+                  assert(src1[d] >= dmin[d] && src1[d] < dmax[d]);
+#endif
+                  const CCTK_REAL grad = val0 - var(src1);
+                  val += CCTK_REAL(inormal[d] * (dst[d] - src[d])) * grad;
+                }
+              }
+            }
           }
 #ifdef CCTK_DEBUG
           for (int d = 0; d < dim; ++d)
