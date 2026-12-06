@@ -20,7 +20,12 @@ def _expression(node, source, names):
     if isinstance(node, ast.List):
         return [_expression(item, source, names) for item in node.elts]
     if isinstance(node, ast.Constant):
-        return Fraction(ast.get_source_segment(source, node))
+        if hasattr(ast, "get_source_segment"):
+            return Fraction(ast.get_source_segment(source, node))
+        return Fraction(str(node.value))
+    num_type = getattr(ast, "Num", None)
+    if num_type is not None and isinstance(node, num_type):
+        return Fraction(str(node.n))
     if isinstance(node, ast.Name):
         return names[node.id]
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
