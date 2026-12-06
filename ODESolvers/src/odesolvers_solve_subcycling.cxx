@@ -109,6 +109,25 @@ extern "C" void ODESolvers_Solve_Subcycling(CCTK_ARGUMENTS) {
   static Timer timer("ODESolvers::Solve");
   Interval interval(timer);
 
+  // Guard against mid-run steering of ODESolvers::method to a scheme whose
+  // stage count does not match the subcycling k-bands allocated at startup;
+  // the check below aborts on a mismatch.
+  int expected_stages = -1;
+  if (CCTK_EQUALS(method, "RK4") || CCTK_EQUALS(method, "IMEX42L"))
+    expected_stages = 4;
+  else if (CCTK_EQUALS(method, "SSPRK3") || CCTK_EQUALS(method, "IMEX32L"))
+    expected_stages = 3;
+  else
+    CCTK_VERROR("ODESolvers::method = \"%s\" is not supported with "
+                "Driver::use_subcycling",
+                method);
+  if (expected_stages != ghext->num_rk_stages)
+    CCTK_VERROR("ODESolvers::method = \"%s\" requires %d subcycling stages, "
+                "but subcycling bands were initialized for %d stages. "
+                "Steering ODESolvers::method across different stage counts "
+                "is not supported with Driver::use_subcycling.",
+                method, expected_stages, ghext->num_rk_stages);
+
   const CCTK_REAL dt = CCTK_DELTA_TIME;
   current_step_delta_time = dt;
 
@@ -177,9 +196,15 @@ extern "C" void ODESolvers_Solve_Subcycling(CCTK_ARGUMENTS) {
     if (verbose)
       CCTK_VINFO("Taking implicit step #%d at t=%g with dt=%g", n,
                  double(cctkGH->cctk_time), double(step_dt));
-    *const_cast<CCTK_REAL *>(&cctkGH->cctk_delta_time) = step_dt;
+    // CCTK_DELTA_TIME expands to (cctkGH->cctk_delta_time / cctkGH->cctk_timefac).
+    // Preserve the raw coarse timestep field and scale by cctk_timefac so the
+    // implicit hook sees CCTK_DELTA_TIME == step_dt and CarpetX's coarse clock
+    // is never corrupted on fine subcycling batches.
+    const CCTK_REAL saved_raw_dt = cctkGH->cctk_delta_time;
+    *const_cast<CCTK_REAL *>(&cctkGH->cctk_delta_time) =
+        step_dt * cctkGH->cctk_timefac;
     CallScheduleGroup(cctkGH, "ODESolvers_ImplicitStep");
-    *const_cast<CCTK_REAL *>(&cctkGH->cctk_delta_time) = dt;
+    *const_cast<CCTK_REAL *>(&cctkGH->cctk_delta_time) = saved_raw_dt;
     var.check_valid(make_valid_int(),
                     "ODESolvers after calling ODESolvers_ImplicitStep");
     mark_invalid(dep_groups);
@@ -640,6 +665,7 @@ extern "C" void ODESolvers_Solve_Subcycling_Recovery(CCTK_ARGUMENTS) {
     SyncGroupsByDirIProlongateOnly(cctkGH, var_groups.size(), var_groups.data(),
                                    nullptr, /*tl=*/0);
 
+    bool reconstructed = false;
     active_levels->loop_coarse_to_fine([&](auto &restrict leveldata) {
       const int level = leveldata.level;
       if (level == 0)
@@ -662,6 +688,7 @@ extern "C" void ODESolvers_Solve_Subcycling_Recovery(CCTK_ARGUMENTS) {
       }
       if (!have_bands)
         return;
+      reconstructed = true;
       // Mirror the previous fine substep's calcys_rmbnd at the virtual
       // end-of-step: base offset 0.0 plus the +0.5 give xsi = 0.5, stage0 = 1,
       // dtc = dt*2.
@@ -675,6 +702,13 @@ extern "C" void ODESolvers_Solve_Subcycling_Recovery(CCTK_ARGUMENTS) {
     });
     synchronize();
     var.set_valid(make_valid_all());
+    if (reconstructed) {
+      // Mid-cycle dense output just updated evolved refinement-boundary ghosts
+      // after POST_RECOVER_VARIABLES already ran ODESolvers_PostStep. Re-run
+      // ODESolvers_PostStep so dependent variables (primitives, etc.) match
+      // the restored ghost state before the first post-recovery RHS.
+      CallScheduleGroup(cctkGH, "ODESolvers_PostStep");
+    }
   }
 }
 
