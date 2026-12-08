@@ -238,6 +238,8 @@ inline void mark_invalid(const std::vector<int> &groups) {
   CarpetX::active_levels->loop_serially([&](const auto &leveldata) {
     for (const int gi : groups) {
       auto &groupdata = *leveldata.groupdata.at(gi);
+      if (groupdata.mfab.empty())
+        continue;
       // Invalidate all variables of the current time level
       const int tl = 0;
       for (auto &why_valid : groupdata.valid.at(tl))

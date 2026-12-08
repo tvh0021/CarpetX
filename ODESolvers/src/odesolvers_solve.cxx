@@ -55,6 +55,8 @@ extern "C" void ODESolvers_Solve(CCTK_ARGUMENTS) {
         continue;
 
       auto &groupdata = *groupdataptr;
+      if (groupdata.mfab.empty())
+        continue;
       const int rhs_gi = get_group_rhs(groupdata.groupindex);
       if (rhs_gi >= 0) {
         assert(rhs_gi != groupdata.groupindex);

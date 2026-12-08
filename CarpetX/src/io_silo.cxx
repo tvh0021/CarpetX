@@ -843,6 +843,8 @@ void OutputSilo(const cGH *restrict const cctkGH,
             continue;
 
           const auto &groupdata = *leveldata.groupdata.at(gi);
+          if (groupdata.mfab.empty())
+            continue;
           // TODO: Check that group has the default number of ghost zones
           const int numvars = groupdata.numvars;
           const int tl = 0;
@@ -1170,6 +1172,8 @@ void OutputSilo(const cGH *restrict const cctkGH,
       const auto &patchdata0 = ghext->patchdata.at(0);
       const auto &leveldata0 = patchdata0.leveldata.at(0);
       const auto &groupdata0 = *leveldata0.groupdata.at(gi);
+      if (groupdata0.mfab.empty())
+        continue;
       const int numvars = groupdata0.numvars;
       const int tl = 0;
       const amrex::MultiFab &mfab0 = *groupdata0.mfab[tl];

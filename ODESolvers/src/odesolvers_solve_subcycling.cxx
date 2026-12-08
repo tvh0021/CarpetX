@@ -36,6 +36,8 @@ solve_setup_t collect_solve_setup() {
         continue;
 
       auto &groupdata = *groupdataptr;
+      if (groupdata.mfab.empty())
+        continue;
       const int rhs_gi = get_group_rhs(groupdata.groupindex);
       if (rhs_gi >= 0) {
         assert(rhs_gi != groupdata.groupindex);
