@@ -1122,6 +1122,9 @@ int Initialise(tFleshConfig *config) {
 
   // Set up cctkGH
   setup_cctkGH(cctkGH);
+  // setup_cctkGH resets the time to 0; start from the initial time
+  cctkGH->cctk_time = *static_cast<const CCTK_REAL *>(
+      CCTK_ParameterGet("cctk_initial_time", "Cactus", nullptr));
   enter_global_mode(cctkGH);
   ghext->global_cctkGH = GHExt::cctkGHptr(copy_cctkGH(cctkGH));
 

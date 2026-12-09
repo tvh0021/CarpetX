@@ -162,9 +162,20 @@ void FillPatch_Prolongate(
 
     delete mfab_crse_patch_ptr;
 
-    tasks3.submit_serially([&groupdata, &mfab, mfab_fine_patch_ptr]() {
+    tasks3.submit_serially([&groupdata, &mfab, &fgeom,
+                            mfab_fine_patch_ptr]() {
       // Finish copying fine buffer into destination
       mfab.ParallelCopy_finish();
+
+      // The prolongation region (FPinfo) excludes same-level boxes but not
+      // their periodic images, so the copy above overwrote ghosts across a
+      // periodic face with interpolated coarse data. Refill those from the
+      // periodic images, as AMReX's FillPatchTwoLevels does by syncing last;
+      // otherwise a face on the periodic boundary gets two different values
+      // and the fluxes stop telescoping across it.
+      if (fgeom.isAnyPeriodic())
+        mfab.FillBoundary(0, mfab.nComp(), mfab.nGrowVect(),
+                          fgeom.periodicity());
 
       // Apply symmetry and boundary conditions
       groupdata.apply_boundary_conditions(mfab);
