@@ -439,11 +439,15 @@ extern "C" void ODESolvers_Solve_Subcycling(CCTK_ARGUMENTS) {
             // Numerical projections performed by PostStep must not enter the
             // additive Runge-Kutta tableau, so extract the increment before
             // PostStep, into rhs (not into a copy of var, whose validity
-            // would be overwritten with interior-only).
-            statecomp_t::lincomb(
-                rhs, 0.0,
-                vector<CCTK_REAL>{1.0 / (diag * dt), -1.0 / (diag * dt)},
-                vector<const statecomp_t *>{&var, &base}, make_valid_int());
+            // would be overwritten with interior-only). Subtract first, then
+            // scale: c*var - c*base contracts to an FMA that leaves the
+            // rounding error of c*var when var == base.
+            statecomp_t::lincomb(rhs, 0.0, vector<CCTK_REAL>{1.0, -1.0},
+                                 vector<const statecomp_t *>{&var, &base},
+                                 make_valid_int());
+            statecomp_t::lincomb(rhs, 1.0 / (diag * dt), vector<CCTK_REAL>{},
+                                 vector<const statecomp_t *>{},
+                                 make_valid_int());
             rhs.check_valid(make_valid_int(),
                             "ODESolvers effective implicit RHS");
             g = rhs.copy(make_valid_int());
