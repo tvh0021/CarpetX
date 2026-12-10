@@ -1340,6 +1340,11 @@ int Initialise(tFleshConfig *config) {
         static Timer timer("InitialiseRegrid [refined]");
         Interval interval(timer);
 
+        assert(!active_levels);
+        active_levels = std::make_optional<active_levels_t>(0, ghext->num_levels());
+        CCTK_Traverse(cctkGH, "CarpetX_PreRegrid");
+        active_levels = std::optional<active_levels_t>();
+
         for (const auto &patchdata : ghext->patchdata) {
 
           const int old_numlevels = patchdata.amrcore->finestLevel() + 1;
@@ -1381,6 +1386,11 @@ int Initialise(tFleshConfig *config) {
             }
           } // omp critical
         } // for patchdata
+
+        assert(!active_levels);
+        active_levels = std::make_optional<active_levels_t>(0, ghext->num_levels());
+        CCTK_Traverse(cctkGH, "CarpetX_PostRegrid");
+        active_levels = std::optional<active_levels_t>();
 
         int first_modified_level = INT_MAX;
         int last_modified_level = -1;
@@ -1777,6 +1787,20 @@ int Evolve(tFleshConfig *config) {
       static Timer timer("EvolveRegrid");
       Interval interval(timer);
 
+      int regrid_min_level = ghext->num_levels();
+      for (const auto &patchdata : ghext->patchdata) {
+        for (int level = patchdata.leveldata.size() - 1; level >= 0; --level) {
+          if (patchdata.leveldata.at(level).iteration != iteration)
+            break;
+          regrid_min_level = std::min(regrid_min_level, level);
+        }
+      }
+      assert(!active_levels);
+      active_levels =
+          std::make_optional<active_levels_t>(regrid_min_level, ghext->num_levels());
+      CCTK_Traverse(cctkGH, "CarpetX_PreRegrid");
+      active_levels = std::optional<active_levels_t>();
+
       for (const auto &patchdata : ghext->patchdata) {
 
         int min_active_level = -1;
@@ -1847,6 +1871,12 @@ int Evolve(tFleshConfig *config) {
           }
         } // omp critical
       } // for patchdata
+
+      assert(!active_levels);
+      active_levels =
+          std::make_optional<active_levels_t>(regrid_min_level, ghext->num_levels());
+      CCTK_Traverse(cctkGH, "CarpetX_PostRegrid");
+      active_levels = std::optional<active_levels_t>();
 
       int first_modified_level = INT_MAX;
       int last_modified_level = -1;

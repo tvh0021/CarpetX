@@ -45,3 +45,11 @@ SCHEDULE CarpetX_Shutdown AT shutdown AS Driver_Shutdown
   LANG: C
   OPTIONS: meta
 } "Shut down the driver"
+
+SCHEDULE GROUP CarpetX_PreRegrid
+{
+} "Run immediately before CarpetX regrids"
+
+SCHEDULE GROUP CarpetX_PostRegrid
+{
+} "Run immediately after CarpetX regrids (even if no level changed)"
