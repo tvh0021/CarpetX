@@ -1,0 +1,44 @@
+# Schedule definitions for thorn TestODESolversIMEX
+
+STORAGE: pr_state pr_rhs kaps_state kaps_rhs be_state be_rhs beu_state beu_rhs
+
+SCHEDULE TestODESolversIMEX_Initial AT initial
+{
+  LANG: C
+  WRITES: pr_state(interior) kaps_state(interior) be_state(interior) beu_state(interior)
+  SYNC: pr_state kaps_state be_state beu_state
+} "Initialize the model problems"
+
+SCHEDULE TestODESolversIMEX_RHS IN ODESolvers_RHS
+{
+  LANG: C
+  READS: pr_state(interior) kaps_state(interior) be_state(interior) beu_state(interior)
+  WRITES: pr_rhs(interior) kaps_rhs(interior) be_rhs(interior) beu_rhs(interior)
+} "Explicit part F"
+
+SCHEDULE TestODESolversIMEX_ImplicitRHS IN ODESolvers_ImplicitRHS
+{
+  LANG: C
+  READS: pr_state(interior) kaps_state(interior) be_state(interior) beu_state(interior)
+  WRITES: pr_rhs(interior) kaps_rhs(interior) be_rhs(interior) beu_rhs(interior)
+} "Implicit part G evaluated explicitly"
+
+SCHEDULE TestODESolversIMEX_ImplicitStep IN ODESolvers_ImplicitStep
+{
+  LANG: C
+  READS: pr_state(interior) kaps_state(interior) be_state(interior) beu_state(interior)
+  WRITES: pr_state(interior) kaps_state(interior) be_state(interior) beu_state(interior)
+} "Solve Y = base + h G(Y, t) with h = cctk_delta_time"
+
+SCHEDULE TestODESolversIMEX_PostStep IN ODESolvers_PostStep
+{
+  LANG: C
+  OPTIONS: global
+  SYNC: pr_state kaps_state be_state beu_state
+} "Synchronize"
+
+SCHEDULE TestODESolversIMEX_Output AT analysis
+{
+  LANG: C
+  READS: pr_state(interior) kaps_state(interior) be_state(interior) beu_state(interior)
+} "Print errors against the exact solutions at the last iteration"

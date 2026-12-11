@@ -10,10 +10,20 @@ extern "C" void ODESolvers_InitConstants(CCTK_ARGUMENTS) {
   *do_substeps = 0;
 
   // Publish the active RK stage count for the subcycling band machinery
-  // (read by CarpetX::build_bands and the recovery path).
-  CarpetX::ghext->num_rk_stages =
-      (CCTK_EQUALS(method, "SSPRK3") || CCTK_EQUALS(method, "IMEX32L")) ? 3
-                                                                        : 4;
+  // (read by CarpetX::build_bands and the recovery path, only under
+  // Driver::use_subcycling). IMEX methods take it from their tableau.
+  const imex_tableau_t *const imex = imex_tableau_for_method(method);
+  const int nstages = imex                           ? imex->nstages
+                      : CCTK_EQUALS(method, "SSPRK3") ? 3
+                                                      : 4;
+  // The subcycling driver has no stage loop wider than its bands
+  // (CarpetX::max_num_rk_stages) and no ARK436L2SA branch (gpu4 ledger K009).
+  if (use_subcycling && CCTK_EQUALS(method, "ARK436L2SA"))
+    CCTK_VERROR("ODESolvers::method = \"%s\" (%d stages) is not supported "
+                "with Driver::use_subcycling; it runs on the unigrid driver "
+                "only",
+                method, nstages);
+  CarpetX::ghext->num_rk_stages = nstages;
 }
 
 extern "C" void ODESolvers_Solve(CCTK_ARGUMENTS) {
@@ -641,6 +651,12 @@ extern "C" void ODESolvers_Solve(CCTK_ARGUMENTS) {
   } else if (CCTK_EQUALS(method, "IMEX122") ||
              CCTK_EQUALS(method, "Implicit Euler")) {
     run_imex(imex122);
+
+  } else if (CCTK_EQUALS(method, "ARK436L2SA")) {
+    // 6 stages: the largest lincomb is the final update with
+    // 1 + 5 + 5 = 11 nonzero sources (b[1] = 0); statecomp_t::lincomb
+    // supports 16 (solve.cxx).
+    run_imex(imex_ark436l2sa);
 
   } else {
     assert(0);

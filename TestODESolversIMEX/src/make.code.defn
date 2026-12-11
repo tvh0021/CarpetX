@@ -1,0 +1,7 @@
+# Main make.code.defn file for thorn TestODESolversIMEX
+
+# Source files in this directory
+SRCS = imex.cxx
+
+# Subdirectories containing source files
+SUBDIRS =

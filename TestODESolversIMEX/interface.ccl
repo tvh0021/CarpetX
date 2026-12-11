@@ -1,0 +1,17 @@
+# Interface definition for thorn TestODESolversIMEX
+
+IMPLEMENTS: TestODESolversIMEX
+
+USES INCLUDE HEADER: loop_device.hxx
+
+CCTK_REAL pr_state TYPE=gf CENTERING={ccc} TAGS='rhs="pr_rhs"' { pr_y } "Prothero-Robinson state"
+CCTK_REAL pr_rhs TYPE=gf CENTERING={ccc} TAGS='checkpoint="no"' { pr_y_rhs } "Prothero-Robinson RHS"
+
+CCTK_REAL kaps_state TYPE=gf CENTERING={ccc} TAGS='rhs="kaps_rhs"' { kaps_y1 kaps_y2 } "Kaps state"
+CCTK_REAL kaps_rhs TYPE=gf CENTERING={ccc} TAGS='checkpoint="no"' { kaps_y1_rhs kaps_y2_rhs } "Kaps RHS"
+
+CCTK_REAL be_state TYPE=gf CENTERING={ccc} TAGS='rhs="be_rhs"' { be_Br be_Bi be_Er be_Ei } "Resistive Maxwell mode, prepared"
+CCTK_REAL be_rhs TYPE=gf CENTERING={ccc} TAGS='checkpoint="no"' { be_Br_rhs be_Bi_rhs be_Er_rhs be_Ei_rhs } "Resistive Maxwell mode RHS, prepared"
+
+CCTK_REAL beu_state TYPE=gf CENTERING={ccc} TAGS='rhs="beu_rhs"' { beu_Br beu_Bi beu_Er beu_Ei } "Resistive Maxwell mode, unprepared"
+CCTK_REAL beu_rhs TYPE=gf CENTERING={ccc} TAGS='checkpoint="no"' { beu_Br_rhs beu_Bi_rhs beu_Er_rhs beu_Ei_rhs } "Resistive Maxwell mode RHS, unprepared"

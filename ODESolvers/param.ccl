@@ -15,6 +15,7 @@ KEYWORD method "ODE solver method" STEERABLE=always
   "IMEX42L" :: "RK4-explicit / L-stable DIRK implicit IMEX(4,4,2)"
   "IMEX32L" :: "Pareschi-Russo IMEX-SSP3(3,3,2), distinct explicit/implicit stage times; replaces the former inconsistent CK tableau"
   "IMEX122" :: "Explicit/implicit midpoint, second order and A-stable but not L-stable"
+  "ARK436L2SA" :: "Kennedy-Carpenter ARK4(3)6L[2]SA: 6 stages, explicit first stage, stiffly accurate ESDIRK implicit part, additive order 4; unigrid driver only (refused with Driver::use_subcycling)"
   "Implicit Euler" :: "Deprecated compatibility alias of IMEX122; this is midpoint, not backward Euler"
 } "RK2"
 

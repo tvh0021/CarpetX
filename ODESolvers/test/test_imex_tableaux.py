@@ -15,24 +15,39 @@ import unittest
 
 THORN = Path(__file__).resolve().parents[1]
 
+# Additive (coupled) order of each tableau in imex_tableaux.hxx.
+ADDITIVE_ORDER = {"imex122": 2, "imex32l": 2, "imex42l": 2,
+                  "imex_ark436l2sa": 4}
 
-def _expression(node, source, names):
+
+def _expression(node, source, names, as_double=False):
+    """Evaluate a coefficient expression from imex_tableaux.hxx.
+
+    as_double=False: exact rationals of the source text.
+    as_double=True: IEEE double arithmetic in the source's operation order,
+    i.e. the values the compiled tableau holds.
+    """
+    def ev(item):
+        return _expression(item, source, names, as_double)
     if isinstance(node, ast.List):
-        return [_expression(item, source, names) for item in node.elts]
+        return [ev(item) for item in node.elts]
     if isinstance(node, ast.Constant):
         if hasattr(ast, "get_source_segment"):
-            return Fraction(ast.get_source_segment(source, node))
-        return Fraction(str(node.value))
+            text = ast.get_source_segment(source, node)
+        else:
+            text = str(node.value)
+        return float(text) if as_double else Fraction(text)
     num_type = getattr(ast, "Num", None)
     if num_type is not None and isinstance(node, num_type):
-        return Fraction(str(node.n))
+        return float(node.n) if as_double else Fraction(str(node.n))
     if isinstance(node, ast.Name):
-        return names[node.id]
+        value = names[node.id]
+        return float(value) if as_double else value
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
-        return -_expression(node.operand, source, names)
+        return -ev(node.operand)
     if isinstance(node, ast.BinOp):
-        left = _expression(node.left, source, names)
-        right = _expression(node.right, source, names)
+        left = ev(node.left)
+        right = ev(node.right)
         operations = {ast.Add: lambda: left + right,
                       ast.Sub: lambda: left - right,
                       ast.Mult: lambda: left * right,
@@ -41,14 +56,26 @@ def _expression(node, source, names):
     raise ValueError(f"Unexpected coefficient syntax: {ast.dump(node)}")
 
 
-def read_tableaux():
+def _to_fraction(value):
+    if isinstance(value, list):
+        return [_to_fraction(item) for item in value]
+    return Fraction(value)
+
+
+def read_tableaux(as_double=False):
+    """Every imex_tableau_t definition in imex_tableaux.hxx, by C++ name.
+
+    as_double=True returns the double-rounded coefficients the compiled
+    tableau holds, as exact Fractions of those doubles.
+    """
     source = (THORN / "src/imex_tableaux.hxx").read_text()
     source = re.sub(r"//[^\n]*", "", source)
     gamma = re.search(r"imex_gamma\s*=\s*([\d.]+)\s*;", source)
     names = {"imex_gamma": Fraction(gamma.group(1))}
     result = {}
-    for name in ("imex32l", "imex42l", "imex122"):
-        start = source.index("{", source.index(f"imex_tableau_t {name}"))
+    for match in re.finditer(r"imex_tableau_t\s+(\w+)\s*\{", source):
+        name = match.group(1)
+        start = match.end() - 1
         depth = 1
         end = start + 1
         while depth:
@@ -56,16 +83,28 @@ def read_tableaux():
             end += 1
         expression = source[start:end].replace("{", "[").replace("}", "]")
         fields = _expression(ast.parse(expression, mode="eval").body,
-                             expression, names)
+                             expression, names, as_double)
+        if as_double:
+            fields = _to_fraction(fields)
         stages, ce, ci, ae, ai, be, bi = fields
         # std::array<std::array<...>> has one extra aggregate brace pair.
         if len(ae) == 1:
             ae, ai = ae[0], ai[0]
         n = int(stages)
-        result[name] = {"n": n, "ce": ce[:n], "ci": ci[:n],
-                        "ae": [row[:n] for row in ae[:n]],
-                        "ai": [row[:n] for row in ai[:n]],
-                        "be": be[:n], "bi": bi[:n]}
+
+        def pad(row):
+            row = list(row[:n])
+            return row + [Fraction(0)] * (n - len(row))
+
+        def rows(matrix):
+            matrix = [pad(row) for row in matrix[:n]]
+            return matrix + [[Fraction(0)] * n for _ in range(n - len(matrix))]
+
+        result[name] = {"n": n, "ce": pad(ce), "ci": pad(ci),
+                        "ae": rows(ae), "ai": rows(ai),
+                        "be": pad(be), "bi": pad(bi)}
+    if not result:
+        raise ValueError("no imex_tableau_t definitions found")
     return result
 
 
@@ -143,7 +182,8 @@ class TestIMEX(unittest.TestCase):
         self.assertTrue(all(tableau["ai"][i][i] > 0 for i in range(3)))
 
     def test_explicit_orders(self):
-        for name, order in (("imex32l", 3), ("imex42l", 4), ("imex122", 2)):
+        for name, order in (("imex32l", 3), ("imex42l", 4), ("imex122", 2),
+                            ("imex_ark436l2sa", 4)):
             with self.subTest(method=name):
                 errors = []
                 for n in (16, 32):
@@ -152,9 +192,13 @@ class TestIMEX(unittest.TestCase):
                 observed = math.log2(errors[0] / errors[1])
                 self.assertLess(abs(observed - order), 0.12)
 
+    def test_tableau_list_is_complete(self):
+        self.assertEqual(set(self.tableaux), set(ADDITIVE_ORDER))
+
     def test_implicit_and_mixed_nonautonomous_order(self):
         # y'=a*y+p*t + b*y+q*t; actual explicit/implicit times differ for32L.
         for name, tableau in self.tableaux.items():
+            order = ADDITIVE_ORDER[name]
             for a, b, p, q in ((0, -1, 0, 0), (-0.3, -0.7, 0, 0),
                                (-0.3, -0.7, 0.4, -0.1), (0, -1, 0, 0.5)):
                 with self.subTest(method=name, equation=(a, b, p, q)):
@@ -168,14 +212,14 @@ class TestIMEX(unittest.TestCase):
                                                       1 / n, a, b, p, q)
                         errors.append(abs(value - exact))
                     observed = math.log2(errors[0] / errors[1])
-                    self.assertLess(abs(observed - 2), 0.13)
+                    self.assertLess(abs(observed - order), 0.13)
 
     def test_pure_implicit_stability(self):
         for name, tableau in self.tableaux.items():
             for z in (-Fraction(1, 100), -1, -10, -1000):
                 self.assertLessEqual(abs(amplification(tableau, 0, z)), 1)
         stiff = -10**16
-        for name in ("imex32l", "imex42l"):
+        for name in ("imex32l", "imex42l", "imex_ark436l2sa"):
             self.assertLess(abs(amplification(self.tableaux[name], 0, stiff)), Fraction(1, 10**12))
         # Midpoint does not damp an arbitrarily stiff decay mode.
         self.assertAlmostEqual(float(amplification(self.tableaux["imex122"], 0, stiff)), -1)
@@ -225,10 +269,14 @@ class TestIMEX(unittest.TestCase):
                 self.assertNotIn("kprime2", source)
         ordinary = (THORN / "src/odesolvers_solve.cxx").read_text()
         self.assertIn("run_imex(imex122);", ordinary)
+        self.assertIn("run_imex(imex_ark436l2sa);", ordinary)
         # IMEX122 has 2 stages; the subcycling band machinery sizes its
         # dense output by num_rk_stages (3 or 4), so it is not supported there.
         subcycling = (THORN / "src/odesolvers_solve_subcycling.cxx").read_text()
         self.assertNotIn("run_imex(imex122);", subcycling)
+        # ARK436L2SA has 6 stages: refused under subcycling (gpu4 K009).
+        self.assertNotIn("run_imex(imex_ark436l2sa);", subcycling)
+        self.assertIn('CCTK_EQUALS(method, "ARK436L2SA")', subcycling)
 
     def test_diagonal_increment_precedes_explicit_projection(self):
         for filename in ("odesolvers_solve.cxx", "odesolvers_solve_subcycling.cxx"):
