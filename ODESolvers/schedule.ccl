@@ -2,6 +2,12 @@
 
 STORAGE: do_substeps
 
+SCHEDULE ODESolvers_CheckImexParams AT CCTK_PARAMCHECK
+{
+  LANG: C
+  OPTIONS: global
+} "gpu4 A0: refuse imex_stage_base_poststep = light until phase D1"
+
 SCHEDULE ODESolvers_InitConstants AT WRAGH
 {
   LANG: C
@@ -152,6 +158,10 @@ if(use_subcycling) {
   SCHEDULE GROUP ODESolvers_ImplicitStep
   {
   } "Take an implicit step everywhere on the grid"
+
+  SCHEDULE GROUP ODESolvers_PreImplicitStep
+  {
+  } "Linear input preparation of the IMEX stage base before the implicit solve (gpu4; not called yet)"
 
   SCHEDULE GROUP ODESolvers_EstimateError
   {

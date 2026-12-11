@@ -18,6 +18,12 @@ KEYWORD method "ODE solver method" STEERABLE=always
   "Implicit Euler" :: "Deprecated compatibility alias of IMEX122; this is midpoint, not backward Euler"
 } "RK2"
 
+KEYWORD imex_stage_base_poststep "gpu4: what runs on the IMEX stage base before the implicit solve" STEERABLE=never
+{
+  "full" :: "v1: the full ODESolvers_PostStep group"
+  "light" :: "gpu4 D1: the ODESolvers_PreImplicitStep group instead (not yet implemented, refused)"
+} "full"
+
 BOOLEAN verbose "Verbose output" STEERABLE=always
 {
 } "no"
