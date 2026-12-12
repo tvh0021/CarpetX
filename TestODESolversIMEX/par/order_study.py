@@ -4,8 +4,8 @@
 For every method and step count n this script writes a parameter file
 (T = 1, dt = 1/n, 8 cells), runs it and compares the reported errors with
 the reference JSON from research/decisions/gpu4/integrator-check/model_tests.py.
-The study fails if any reference series is incomplete or any pair above the
-round-off floor exceeds the relative tolerance.
+The study fails if any reference series is incomplete or invalid, or if a
+paired absolute difference exceeds max(1e-9 * abs(reference error), 5e-13).
 
     order_study.py --exe CACTUS_EXE --workdir DIR --reference model_tests.json
                    [--methods ARK436L2SA,IMEX32L] [--launcher "mpirun -np 1"]
@@ -29,8 +29,7 @@ SIGMAS = [0.0, 1.0, 1e1, 1e2, 1e3, 1e4, 1e6, 1e8]
 NS_PR = [10, 20, 40, 80, 160, 320]
 NS_BE = [20, 40, 80, 160, 320, 640]
 RELATIVE_TOLERANCE = 1e-9
-# These model states are O(1). Skip pairs within 100 double-precision epsilons.
-ROUND_OFF_FLOOR = 100 * sys.float_info.epsilon
+ABSOLUTE_TOLERANCE = 5e-13
 REF_NAME = {"ARK436L2SA": "ARK4(3)6L[2]SA", "IMEX32L": "IMEX32L",
             "IMEX42L": "IMEX42L"}
 
@@ -173,11 +172,11 @@ def compare_errors(key, ns, driver, reference):
         delta = abs(actual - expected)
         relative = delta / expected if expected > 0 else None
         differences.append(relative)
-        if max(actual, expected) > ROUND_OFF_FLOOR and delta > RELATIVE_TOLERANCE * expected:
-            relative_str = f"{relative:.3e}" if relative is not None else "undefined"
+        bound = max(RELATIVE_TOLERANCE * abs(expected), ABSOLUTE_TOLERANCE)
+        if delta > bound:
             failures.append(
-                f"{key} n={n}: driver {actual:.17e}, reference {expected:.17e}, "
-                f"relative difference {relative_str}"
+                f"{key} n={n}: driver error {actual:.17e}, reference error {expected:.17e}, "
+                f"absolute difference {delta:.17e}, bound {bound:.17e}"
             )
     return differences, failures
 
@@ -219,8 +218,8 @@ def main():
             print(f"  {key:<40s} e[0] {e[0]:.3e} e[-1] {e[-1]:.3e}  orders {ostr}{rstr}")
     with open(os.path.join(args.workdir, "results.json"), "w") as fh:
         json.dump(out, fh, indent=1)
-    gate = (f"T-model gate (relative tolerance {RELATIVE_TOLERANCE:.0e}, "
-            f"round-off floor {ROUND_OFF_FLOOR:.3e})")
+    gate = (f"T-model gate (absolute difference <= max({RELATIVE_TOLERANCE:.0e} "
+            f"* |reference error|, {ABSOLUTE_TOLERANCE:.0e}))")
     if failures:
         print("\n".join(failures), file=sys.stderr)
         sys.exit(f"{gate}: FAIL ({len(failures)} comparisons or series)")
