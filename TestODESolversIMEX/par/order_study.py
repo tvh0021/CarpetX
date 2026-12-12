@@ -2,12 +2,12 @@
 """Order study for TestODESolversIMEX through the real ODESolvers driver.
 
 For every method and step count n this script writes a parameter file
-(T = 1, dt = 1/n, 8 cells), runs it, parses the RESULT lines and prints
-errors, observed orders between successive n and, when a reference JSON from
-research/decisions/gpu4/integrator-check/model_tests.py is given, the
-relative difference |e_driver - e_python| / e_python per entry.
+(T = 1, dt = 1/n, 8 cells), runs it and compares the reported errors with
+the reference JSON from research/decisions/gpu4/integrator-check/model_tests.py.
+The study fails if any reference series is incomplete or any pair above the
+round-off floor exceeds the relative tolerance.
 
-    order_study.py --exe CACTUS_EXE --workdir DIR [--reference model_tests.json]
+    order_study.py --exe CACTUS_EXE --workdir DIR --reference model_tests.json
                    [--methods ARK436L2SA,IMEX32L] [--launcher "mpirun -np 1"]
 
 --launcher is split on whitespace and prepended to "EXE PARFILE".
@@ -28,6 +28,9 @@ EPSILONS = [1.0, 1e-2, 1e-4, 1e-6, 1e-8]
 SIGMAS = [0.0, 1.0, 1e1, 1e2, 1e3, 1e4, 1e6, 1e8]
 NS_PR = [10, 20, 40, 80, 160, 320]
 NS_BE = [20, 40, 80, 160, 320, 640]
+RELATIVE_TOLERANCE = 1e-9
+# These model states are O(1). Skip pairs within 100 double-precision epsilons.
+ROUND_OFF_FLOOR = 100 * sys.float_info.epsilon
 REF_NAME = {"ARK436L2SA": "ARK4(3)6L[2]SA", "IMEX32L": "IMEX32L",
             "IMEX42L": "IMEX42L"}
 
@@ -152,39 +155,76 @@ def series(method, runs):
                        [r[f"BE|{prep}|{i}|{lab}"] for r in be])
 
 
+def compare_errors(key, ns, driver, reference):
+    if reference is None:
+        return None, [f"{key}: missing reference series"]
+    if not isinstance(reference, list) or len(reference) < len(driver):
+        return None, [f"{key}: expected at least {len(driver)} reference errors"]
+
+    differences, failures = [], []
+    for i, (n, actual) in enumerate(zip(ns, driver)):
+        expected = reference[i]
+        if (not isinstance(expected, (float, int))
+                or not math.isfinite(expected) or expected < 0
+                or not math.isfinite(actual) or actual < 0):
+            differences.append(None)
+            failures.append(f"{key} n={n}: invalid errors {actual!r}, {expected!r}")
+            continue
+        delta = abs(actual - expected)
+        relative = delta / expected if expected > 0 else None
+        differences.append(relative)
+        if max(actual, expected) > ROUND_OFF_FLOOR and delta > RELATIVE_TOLERANCE * expected:
+            relative_str = f"{relative:.3e}" if relative is not None else "undefined"
+            failures.append(
+                f"{key} n={n}: driver {actual:.17e}, reference {expected:.17e}, "
+                f"relative difference {relative_str}"
+            )
+    return differences, failures
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", required=True)
     ap.add_argument("--workdir", required=True)
-    ap.add_argument("--reference")
+    ap.add_argument("--reference", required=True)
     ap.add_argument("--methods", default="ARK436L2SA,IMEX32L")
     ap.add_argument("--launcher", default="mpirun -np 1")
     args = ap.parse_args()
     args.exe = os.path.abspath(args.exe)
     os.makedirs(args.workdir, exist_ok=True)
     methods = args.methods.split(",")
-    ref = json.load(open(args.reference)) if args.reference else {}
+    with open(args.reference) as fh:
+        ref = json.load(fh)
+    if not isinstance(ref, dict):
+        ap.error("--reference must contain a JSON object of error series")
 
     runs = {}
     for method in methods:
         for n in sorted(set(NS_PR + NS_BE)):
             runs[(method, n)] = run_one(args, method, n)
 
-    out = {}
+    out, failures = {}, []
     for method in methods:
         print(f"== {method}")
         for key, ns, e in series(method, runs):
             o = orders(e)
             r = ref.get(key)
-            rel = ([abs(a - b) / b if b > 0 else float("nan")
-                    for a, b in zip(e, r)] if r else None)
+            rel, problems = compare_errors(key, ns, e, r)
+            failures.extend(problems)
             out[key] = {"ns": ns, "driver": e, "orders": o, "python": r,
                         "reldiff": rel}
             ostr = " ".join(f"{x:5.2f}" for x in o)
-            rstr = (f"  max reldiff {max(rel):.2e}" if rel else "  (no reference)")
+            max_rel = max((value for value in rel or [] if value is not None), default=None)
+            rstr = f"  max reldiff {max_rel:.2e}" if max_rel is not None else ""
             print(f"  {key:<40s} e[0] {e[0]:.3e} e[-1] {e[-1]:.3e}  orders {ostr}{rstr}")
     with open(os.path.join(args.workdir, "results.json"), "w") as fh:
         json.dump(out, fh, indent=1)
+    gate = (f"T-model gate (relative tolerance {RELATIVE_TOLERANCE:.0e}, "
+            f"round-off floor {ROUND_OFF_FLOOR:.3e})")
+    if failures:
+        print("\n".join(failures), file=sys.stderr)
+        sys.exit(f"{gate}: FAIL ({len(failures)} comparisons or series)")
+    print(f"{gate}: PASS")
 
 
 if __name__ == "__main__":
