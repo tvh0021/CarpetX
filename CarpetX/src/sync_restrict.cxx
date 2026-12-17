@@ -176,6 +176,7 @@ SyncGroupsByDirIProlongateOnly_impl(const cGH *restrict cctkGH, int numgroups,
   task_manager tasks1;
   task_manager tasks2;
   task_manager tasks3;
+  task_manager tasks4;
 
   for (const int gi : groups) {
     active_levels->loop_serially([&](auto &restrict leveldata) {
@@ -216,10 +217,11 @@ SyncGroupsByDirIProlongateOnly_impl(const cGH *restrict cctkGH, int numgroups,
 
       for (int tl = tl_lo; tl < tl_hi; ++tl) {
 
-        tasks1.submit_serially([&tasks2, &tasks3, &leveldata, &groupdata,
-                                &coarsegroupdata, interpolator, tl]() {
-          FillPatch_ProlongateOnly(tasks2, tasks3, groupdata, coarsegroupdata,
-                                   *groupdata.mfab.at(tl),
+        tasks1.submit_serially([&tasks2, &tasks3, &tasks4, &leveldata,
+                                &groupdata, &coarsegroupdata, interpolator,
+                                tl]() {
+          FillPatch_ProlongateOnly(tasks2, tasks3, tasks4, groupdata,
+                                   coarsegroupdata, *groupdata.mfab.at(tl),
                                    *coarsegroupdata.mfab.at(tl),
                                    ghext->patchdata.at(leveldata.patch)
                                        .amrcore->Geom(leveldata.level),
@@ -237,6 +239,8 @@ SyncGroupsByDirIProlongateOnly_impl(const cGH *restrict cctkGH, int numgroups,
   tasks2.run_tasks_serially();
   synchronize();
   tasks3.run_tasks_serially();
+  synchronize();
+  tasks4.run_tasks_serially();
   synchronize();
 
   sync_multipatch_postcheck(cctkGH, groups, "SyncGroupsByDirIProlongateOnly");
@@ -387,6 +391,7 @@ int SyncGroupsByDirI(const cGH *restrict cctkGH, int numgroups,
   task_manager tasks1;
   task_manager tasks2;
   task_manager tasks3;
+  task_manager tasks4;
 
   for (const int gi : groups) {
     active_levels->loop_serially([&](auto &restrict leveldata) {
@@ -440,9 +445,10 @@ int SyncGroupsByDirI(const cGH *restrict cctkGH, int numgroups,
 
         for (int tl = 0; tl < sync_tl; ++tl) {
 
-          tasks1.submit_serially([&tasks2, &tasks3, &leveldata, &groupdata,
-                                  &coarsegroupdata, interpolator, tl]() {
-            FillPatch_ProlongateGhosts(tasks2, tasks3, groupdata,
+          tasks1.submit_serially([&tasks2, &tasks3, &tasks4, &leveldata,
+                                  &groupdata, &coarsegroupdata, interpolator,
+                                  tl]() {
+            FillPatch_ProlongateGhosts(tasks2, tasks3, tasks4, groupdata,
                                        coarsegroupdata, *groupdata.mfab.at(tl),
                                        *coarsegroupdata.mfab.at(tl),
                                        ghext->patchdata.at(leveldata.patch)
@@ -463,6 +469,8 @@ int SyncGroupsByDirI(const cGH *restrict cctkGH, int numgroups,
   tasks2.run_tasks_serially();
   synchronize();
   tasks3.run_tasks_serially();
+  synchronize();
+  tasks4.run_tasks_serially();
   synchronize();
 
   // Check postconditions
@@ -549,6 +557,7 @@ int SyncGroupsByDirISubcycling(const cGH *restrict cctkGH, int numgroups,
   task_manager tasks1;
   task_manager tasks2;
   task_manager tasks3;
+  task_manager tasks4;
 
   for (const int gi : groups) {
     active_levels->loop_serially([&](auto &restrict leveldata) {
@@ -625,11 +634,11 @@ int SyncGroupsByDirISubcycling(const cGH *restrict cctkGH, int numgroups,
             const amrex::MultiFab *const cmfab_old =
                 do_blend ? coarsegroupdata.mfab.at(1).get() : nullptr;
             const CCTK_REAL tl_w_new = do_blend ? w_new : CCTK_REAL(1);
-            tasks1.submit_serially([&tasks2, &tasks3, &leveldata, &groupdata,
-                                    &coarsegroupdata, interpolator, tl,
-                                    cmfab_old, tl_w_new]() {
+            tasks1.submit_serially([&tasks2, &tasks3, &tasks4, &leveldata,
+                                    &groupdata, &coarsegroupdata, interpolator,
+                                    tl, cmfab_old, tl_w_new]() {
               FillPatch_ProlongateGhosts(
-                  tasks2, tasks3, groupdata, coarsegroupdata,
+                  tasks2, tasks3, tasks4, groupdata, coarsegroupdata,
                   *groupdata.mfab.at(tl), *coarsegroupdata.mfab.at(tl),
                   ghext->patchdata.at(leveldata.patch)
                       .amrcore->Geom(leveldata.level),
@@ -649,6 +658,8 @@ int SyncGroupsByDirISubcycling(const cGH *restrict cctkGH, int numgroups,
   tasks2.run_tasks_serially();
   synchronize();
   tasks3.run_tasks_serially();
+  synchronize();
+  tasks4.run_tasks_serially();
   synchronize();
 
   // Check postconditions

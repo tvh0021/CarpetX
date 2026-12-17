@@ -238,7 +238,10 @@ void define_point_type() {
             });
       });
 
-  // Synchronize (as if there was no prolongation)
+  // Synchronize (as if there was no prolongation). Fill ghosts only: each box
+  // holds its own index on the nodal points it shares with another box, and
+  // FillPatch_Sync would overwrite these valid points with the owner box's
+  // index and so mark them as synchronized.
   {
     CarpetX::task_manager tasks1;
     CarpetX::task_manager tasks2;
@@ -249,8 +252,13 @@ void define_point_type() {
         amrex::MultiFab &mfab_ind = *groupdata.mfab.at(tl);
         tasks1.submit_serially(
             [&tasks2, &groupdata, &mfab_ind, &patchdata, level]() {
-              FillPatch_Sync(tasks2, groupdata, mfab_ind,
-                             patchdata.amrcore->Geom(level));
+              mfab_ind.FillBoundary_nowait(
+                  0, mfab_ind.nComp(), mfab_ind.nGrowVect(),
+                  patchdata.amrcore->Geom(level).periodicity());
+              tasks2.submit_serially([&groupdata, &mfab_ind]() {
+                mfab_ind.FillBoundary_finish();
+                groupdata.apply_boundary_conditions(mfab_ind);
+              });
             });
       }
     }
@@ -307,6 +315,7 @@ void define_point_type() {
     CarpetX::task_manager tasks1;
     CarpetX::task_manager tasks2;
     CarpetX::task_manager tasks3;
+    CarpetX::task_manager tasks4;
     for (const auto &patchdata : CarpetX::ghext->patchdata) {
       for (const auto &leveldata : patchdata.leveldata) {
         const int level = leveldata.level;
@@ -318,11 +327,11 @@ void define_point_type() {
         amrex::MultiFab &mfab_ind = *groupdata.mfab.at(tl);
         amrex::MultiFab &coarsemfab_ind = *coarsegroupdata.mfab.at(tl);
         amrex::Interpolater *const interpolator = groupdata.interpolator;
-        tasks1.submit_serially([&tasks2, &tasks3, &groupdata, &coarsegroupdata,
-                                &mfab_ind, &coarsemfab_ind, &patchdata,
-                                &interpolator, level]() {
-          FillPatch_ProlongateGhosts(tasks2, tasks3, groupdata, coarsegroupdata,
-                                     mfab_ind, coarsemfab_ind,
+        tasks1.submit_serially([&tasks2, &tasks3, &tasks4, &groupdata,
+                                &coarsegroupdata, &mfab_ind, &coarsemfab_ind,
+                                &patchdata, &interpolator, level]() {
+          FillPatch_ProlongateGhosts(tasks2, tasks3, tasks4, groupdata,
+                                     coarsegroupdata, mfab_ind, coarsemfab_ind,
                                      patchdata.amrcore->Geom(level),
                                      patchdata.amrcore->Geom(level - 1),
                                      interpolator, groupdata.bcrecs);
@@ -332,6 +341,7 @@ void define_point_type() {
     tasks1.run_tasks_serially();
     tasks2.run_tasks_serially();
     tasks3.run_tasks_serially();
+    tasks4.run_tasks_serially();
   }
 
   // Check where the indicator changed; these are the prolongated points. If
@@ -630,7 +640,10 @@ void enumerate_points(
     }
   }
 
-  // Synchronize index
+  // Synchronize index. Fill ghosts only: each box numbers its own copy of a
+  // nodal point it shares with another box (or with its periodic image) as a
+  // separate unknown, and FillPatch_Sync would overwrite the non-owner copy's
+  // index with the owner's, so that two stencils land in one Jacobian row.
   {
     CarpetX::task_manager tasks1;
     CarpetX::task_manager tasks2;
@@ -641,8 +654,13 @@ void enumerate_points(
         amrex::MultiFab &mfab_idx = *groupdata.mfab.at(tl);
         tasks1.submit_serially(
             [&tasks2, &patchdata, &groupdata, &mfab_idx, level]() {
-              FillPatch_Sync(tasks2, groupdata, mfab_idx,
-                             patchdata.amrcore->Geom(level));
+              mfab_idx.FillBoundary_nowait(
+                  0, mfab_idx.nComp(), mfab_idx.nGrowVect(),
+                  patchdata.amrcore->Geom(level).periodicity());
+              tasks2.submit_serially([&groupdata, &mfab_idx]() {
+                mfab_idx.FillBoundary_finish();
+                groupdata.apply_boundary_conditions(mfab_idx);
+              });
             });
       }
     }

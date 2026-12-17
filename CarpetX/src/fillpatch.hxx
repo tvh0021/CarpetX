@@ -14,15 +14,20 @@ void FillPatch_Sync(task_manager &tasks2,
                     amrex::MultiFab &mfab, const amrex::Geometry &geom);
 
 // Prolongate ghosts from coarse level, optionally with same-level sync.
-// When do_sync=true, also performs FillBoundary (same-level ghost exchange).
+// When do_sync=true, also performs FillBoundaryAndSync (same-level ghost
+// exchange that also gives shared nodal points one value).
 // When do_sync=false, only performs coarse-to-fine interpolation.
+//
+// Runs in three phases: tasks2 finishes the same-level sync and starts the
+// coarse copy, tasks3 interpolates and starts the fine copy, tasks4 finishes
+// it. Callers run tasks2, tasks3 and tasks4 in that order.
 //
 // Optional time-blend: when cmfab_old != nullptr and w_new != 1, the coarse
 // patch is filled as w_new*cmfab + (1-w_new)*cmfab_old before interpolation.
 // This is used to time-interpolate the coarse source when the fine level is
 // mid-subcycle (misaligned in time with the coarse level).
 void FillPatch_Prolongate(
-    task_manager &tasks2, task_manager &tasks3,
+    task_manager &tasks2, task_manager &tasks3, task_manager &tasks4,
     const GHExt::PatchData::LevelData::GroupData &groupdata,
     const GHExt::PatchData::LevelData::GroupData &coarsegroupdata,
     amrex::MultiFab &mfab, const amrex::MultiFab &cmfab,
@@ -34,28 +39,28 @@ void FillPatch_Prolongate(
 // Prolongate and sync ghosts (same-level exchange + coarse-to-fine
 // interpolation)
 inline void FillPatch_ProlongateGhosts(
-    task_manager &tasks2, task_manager &tasks3,
+    task_manager &tasks2, task_manager &tasks3, task_manager &tasks4,
     const GHExt::PatchData::LevelData::GroupData &groupdata,
     const GHExt::PatchData::LevelData::GroupData &coarsegroupdata,
     amrex::MultiFab &mfab, const amrex::MultiFab &cmfab,
     const amrex::Geometry &fgeom, const amrex::Geometry &cgeom,
     amrex::Interpolater *mapper, const amrex::Vector<amrex::BCRec> &bcrecs,
     const amrex::MultiFab *cmfab_old = nullptr, CCTK_REAL w_new = 1) {
-  FillPatch_Prolongate(tasks2, tasks3, groupdata, coarsegroupdata, mfab, cmfab,
-                       fgeom, cgeom, mapper, bcrecs, /*do_sync=*/true,
+  FillPatch_Prolongate(tasks2, tasks3, tasks4, groupdata, coarsegroupdata, mfab,
+                       cmfab, fgeom, cgeom, mapper, bcrecs, /*do_sync=*/true,
                        cmfab_old, w_new);
 }
 
 // Prolongate only (coarse-to-fine interpolation, no same-level exchange)
 inline void FillPatch_ProlongateOnly(
-    task_manager &tasks2, task_manager &tasks3,
+    task_manager &tasks2, task_manager &tasks3, task_manager &tasks4,
     const GHExt::PatchData::LevelData::GroupData &groupdata,
     const GHExt::PatchData::LevelData::GroupData &coarsegroupdata,
     amrex::MultiFab &mfab, const amrex::MultiFab &cmfab,
     const amrex::Geometry &fgeom, const amrex::Geometry &cgeom,
     amrex::Interpolater *mapper, const amrex::Vector<amrex::BCRec> &bcrecs) {
-  FillPatch_Prolongate(tasks2, tasks3, groupdata, coarsegroupdata, mfab, cmfab,
-                       fgeom, cgeom, mapper, bcrecs, /*do_sync=*/false);
+  FillPatch_Prolongate(tasks2, tasks3, tasks4, groupdata, coarsegroupdata, mfab,
+                       cmfab, fgeom, cgeom, mapper, bcrecs, /*do_sync=*/false);
 }
 
 // Band-to-band prolongation for the subcycling RK k-stages: interpolate the
