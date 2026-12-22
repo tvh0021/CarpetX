@@ -1,6 +1,6 @@
 # Schedule definitions for thorn PoissonX
 
-STORAGE: sol res src
+STORAGE: sol res src need_initial_guess
 
 SCHEDULE PoissonX_Source AT initial BEFORE PDESolvers_Solve
 {
