@@ -28,6 +28,12 @@ before `PostStep` numerical projections. No extra final implicit projection
 is applied. Copies of the evolved state taken after `PostStep` are marked valid
 everywhere, so the next RHS call sees the outer boundaries valid.
 
+- `ARK436L2SA` implements the 6-stage Kennedy & Carpenter ARK4(3)6L[2]SA
+  additive Runge-Kutta scheme (`a_imp[0][0] = 0`, stiffly accurate implicit
+  part `b_imp == a_imp[5]`, explicit part not stiffly accurate because
+  `a_exp[5] != b_exp`). It is fourth order in non-stiff variables and third
+  order in stiff variables in the stiff limit, and is not supported under
+  subcycling.
 - `IMEX42L` retains Table 10 of [Izquierdo et al.](https://arxiv.org/html/2211.00027v2).
   The explicit part is RK4; the additive scheme is second order. Its implicit
   part is L-stable, but that alone is not a stiff coupled-transport guarantee.
@@ -66,15 +72,24 @@ variables need not lie exactly on that manifold. The next first implicit stage
 relaxes them again. This distinction matters when examining output flux
 speckles; it is not permission to append an unweighted implicit projection.
 
+Setting `ODESolvers::imex_stage_base_poststep = "light"` (default `"full"`)
+runs `ODESolvers_PreImplicitStep` instead of the full `ODESolvers_PostStep`
+before implicit stage solves. Use `"light"` only on fixed spacetimes where
+every evolved group syncs and fills outer boundaries inside
+`ODESolvers_PreImplicitStep`; evolving spacetimes (`Z4cow`, `Z4c`) require
+`"full"`.
+
 Run the source-reading math checks without a Cactus build:
 
 ```
 python3 ODESolvers/test/test_imex_tableaux.py
+python3 ODESolvers/test/test_imex_order_conditions.py
 ```
 
-They check the actual shared coefficients, additive order, scalar autonomous
-and time-dependent convergence, stiff limits, and partition-time/source
-contracts; all 11 currently pass. They do not execute the compiled schedules.
+They check the actual shared coefficients, additive order through order 4,
+scalar autonomous and time-dependent convergence, stiff limits, and
+partition-time/source contracts (17 tests pass). They do not execute the
+compiled schedules.
 These checks do not establish all-method AMR order, nonlinear diffusion
 accuracy or long coupled TOV stability; those validations remain required.
 The upstream CUDA and TOV smoke results were obtained on a different branch

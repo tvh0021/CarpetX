@@ -1,3 +1,5 @@
+> **Resistive mode (development branch `resistive/next`, ahead of version 1.1.0).** For the latest release, use branch `resistive/v1` (tag `resistive/v1.1.0`). Read [README-resistive.md](README-resistive.md) and [ODESolvers/README.md](ODESolvers/README.md) for the resistive-mode and IMEX additions. The rest of this file is the CarpetX README.
+
 # [CarpetX](https://github.com/eschnett/CarpetX)
 
 <img
