@@ -606,10 +606,31 @@ int OutputGH(const cGH *restrict cctkGH) {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+namespace {
+// Iteration of the last checkpoint written by this run, or -1
+int last_checkpoint_iteration = -1;
+
+// Iteration at which a checkpoint became due while the levels were not
+// aligned, or -1. The checkpoint is written at the next aligned iteration.
+int postponed_checkpoint_iteration = -1;
+
+// Whether all levels are at the same time. With subcycling, this holds only
+// once every 2^(levels-1) iterations. In between, continuing the run needs the
+// time interpolation data and the iteration number of each level, neither of
+// which is in the checkpoint file, so that recovering from a checkpoint
+// written there would silently give wrong results.
+bool LevelsAreAligned() {
+  const rat64 iteration = ghext->patchdata.at(0).leveldata.at(0).iteration;
+  for (const auto &patchdata : ghext->patchdata)
+    for (const auto &leveldata : patchdata.leveldata)
+      if (leveldata.iteration != iteration)
+        return false;
+  return true;
+}
+} // namespace
+
 void Checkpoint(const cGH *const restrict cctkGH) {
   DECLARE_CCTK_PARAMETERS;
-
-  static int last_checkpoint_iteration = -1;
 
   if (cctkGH->cctk_iteration == recover_iteration) {
     CCTK_VINFO(
@@ -795,14 +816,34 @@ extern "C" void CarpetX_Checkpoint(CCTK_ARGUMENTS) {
       checkpoint_every > 0 && cctk_iteration % checkpoint_every == 0;
   const bool checkpoint_by_walltime = CheckWalltimeTrigger(runtime);
 
-  if (checkpoint_by_iteration || checkpoint_by_walltime) {
+  const bool checkpoint_was_postponed = postponed_checkpoint_iteration >= 0;
+
+  if (checkpoint_by_iteration || checkpoint_by_walltime ||
+      checkpoint_was_postponed) {
+    if (!LevelsAreAligned()) {
+      if (!checkpoint_was_postponed) {
+        CCTK_VINFO("Postponing the checkpoint due at iteration %d to the next "
+                   "iteration at which all refinement levels are aligned",
+                   cctk_iteration);
+        postponed_checkpoint_iteration = cctk_iteration;
+      }
+      return;
+    }
+    std::string triggers =
+        DescribeTriggers("checkpoint_every", checkpoint_by_iteration,
+                         "checkpoint_every_walltime_hours",
+                         checkpoint_by_walltime);
+    if (checkpoint_was_postponed) {
+      if (!triggers.empty())
+        triggers += ", ";
+      triggers += "checkpoint postponed from iteration " +
+                  std::to_string(postponed_checkpoint_iteration);
+      postponed_checkpoint_iteration = -1;
+    }
     CCTK_VINFO("Checkpointing at iteration %d, time %f, run time %.2f h "
                "(triggered by %s)",
                cctk_iteration, double(cctk_time), double(runtime / 3600.0),
-               DescribeTriggers("checkpoint_every", checkpoint_by_iteration,
-                                "checkpoint_every_walltime_hours",
-                                checkpoint_by_walltime)
-                   .c_str());
+               triggers.c_str());
     Checkpoint(cctkGH);
   }
 }
@@ -810,6 +851,27 @@ extern "C" void CarpetX_Checkpoint(CCTK_ARGUMENTS) {
 extern "C" void CarpetX_CheckpointTerminate(CCTK_ARGUMENTS) {
   DECLARE_CCTK_ARGUMENTS;
   DECLARE_CCTK_PARAMETERS;
+
+  if ((checkpoint_on_terminate || postponed_checkpoint_iteration >= 0) &&
+      !LevelsAreAligned()) {
+    // There is no later iteration to postpone to
+    const std::string last_checkpoint =
+        last_checkpoint_iteration >= 0
+            ? "The last checkpoint written by this run is at iteration " +
+                  std::to_string(last_checkpoint_iteration)
+            : std::string("This run has not written any checkpoint");
+    CCTK_VWARN(CCTK_WARN_ALERT,
+               "NOT writing the %s checkpoint: the run ends at iteration %d, "
+               "where the refinement levels are not aligned, and recovering "
+               "from such a checkpoint would give wrong results. %s. With "
+               "subcycling and %d levels, the levels are aligned every %d "
+               "iterations",
+               checkpoint_on_terminate ? "final (IO::checkpoint_on_terminate)"
+                                       : "postponed",
+               cctk_iteration, last_checkpoint.c_str(), ghext->num_levels(),
+               1 << (ghext->num_levels() - 1));
+    return;
+  }
 
   if (checkpoint_on_terminate) {
     const int runtime = CCTK_RunTime(); // seconds
