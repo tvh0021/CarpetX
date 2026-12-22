@@ -15,6 +15,40 @@ REQUIRES FUNCTION CallScheduleGroup
 CCTK_REAL FUNCTION ODESolvers_GetStepDeltaTime()
 PROVIDES FUNCTION ODESolvers_GetStepDeltaTime WITH ODESolvers_ProvideStepDeltaTime LANGUAGE C
 
+# Tableau facts of the IMEX method selected by ODESolvers::method, so that
+# client thorns read them instead of keeping copies (gpu4 ledger K003). They
+# follow the parameter's current value. Stage indices are 0-based: stage i is
+# pass i of the IMEX driver's stage loop, which calls ODESolvers_ImplicitRHS if
+# a_imp[i][i] = 0 and ODESolvers_ImplicitStep otherwise, then ODESolvers_RHS.
+#
+# ODESolvers_IMEXNumStages: number of stages s of the active IMEX tableau, or 0
+#   if ODESolvers::method is not an IMEX method (IMEX42L 4, IMEX32L 3,
+#   IMEX122 2, ARK436L2SA 6).
+# ODESolvers_IMEXFirstStageExplicit: 1 if a_imp[0][0] = 0, i.e. stage 0 takes no
+#   implicit solve and the stiff term is evaluated explicitly at the
+#   start-of-step state through ODESolvers_ImplicitRHS (IMEX42L, IMEX122,
+#   ARK436L2SA); 0 otherwise, and 0 for a non-IMEX method.
+# ODESolvers_IMEXImplicitWeight(i): implicit weight b_imp[i], 0 <= i < s. Can
+#   be negative (ARK436L2SA: b_imp[4] = -2260/8211). Aborts for a non-IMEX
+#   method or an index out of range.
+# ODESolvers_IMEXImplicitDiagonal(i): implicit diagonal a_imp[i][i],
+#   0 <= i < s. The implicit step of stage i is taken with
+#   cctk_delta_time = a_imp[i][i] * dt; zero means stage i has no implicit
+#   solve. Aborts for a non-IMEX method or an index out of range.
+# All four are host functions.
+
+CCTK_INT FUNCTION ODESolvers_IMEXNumStages()
+PROVIDES FUNCTION ODESolvers_IMEXNumStages WITH ODESolvers_ProvideIMEXNumStages LANGUAGE C
+
+CCTK_INT FUNCTION ODESolvers_IMEXFirstStageExplicit()
+PROVIDES FUNCTION ODESolvers_IMEXFirstStageExplicit WITH ODESolvers_ProvideIMEXFirstStageExplicit LANGUAGE C
+
+CCTK_REAL FUNCTION ODESolvers_IMEXImplicitWeight(CCTK_INT IN stage)
+PROVIDES FUNCTION ODESolvers_IMEXImplicitWeight WITH ODESolvers_ProvideIMEXImplicitWeight LANGUAGE C
+
+CCTK_REAL FUNCTION ODESolvers_IMEXImplicitDiagonal(CCTK_INT IN stage)
+PROVIDES FUNCTION ODESolvers_IMEXImplicitDiagonal WITH ODESolvers_ProvideIMEXImplicitDiagonal LANGUAGE C
+
 # these are *always* 0 (false) so that the groups do not execute
 # TODO: this does not handle "IMEX122" yet
 CCTK_INT do_substeps TYPE=SCALAR TAGS='checkpoint="no"' "Dummy condition used to generate schedule printouts"

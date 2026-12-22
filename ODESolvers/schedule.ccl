@@ -2,6 +2,14 @@
 
 STORAGE: do_substeps
 
+if (!CCTK_EQUALS(imex_stage_base_poststep, "full")) {
+  SCHEDULE ODESolvers_CheckImexParams AT CCTK_PARAMCHECK
+  {
+    LANG: C
+    OPTIONS: global
+  } "gpu4 A0/D1: refuse imex_stage_base_poststep = light with an explicit method"
+}
+
 SCHEDULE ODESolvers_InitConstants AT WRAGH
 {
   LANG: C
@@ -152,6 +160,10 @@ if(use_subcycling) {
   SCHEDULE GROUP ODESolvers_ImplicitStep
   {
   } "Take an implicit step everywhere on the grid"
+
+  SCHEDULE GROUP ODESolvers_PreImplicitStep
+  {
+  } "Linear input preparation of the IMEX stage base before the implicit solve (gpu4 D1; called instead of ODESolvers_PostStep under imex_stage_base_poststep = light)"
 
   SCHEDULE GROUP ODESolvers_EstimateError
   {

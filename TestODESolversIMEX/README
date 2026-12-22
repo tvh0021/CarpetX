@@ -1,0 +1,29 @@
+Cactus Code Thorn TestODESolversIMEX
+Author(s)    : gpu4 B1 (CarpetX ODESolvers IMEX check)
+Maintainer(s): resistive-asterx project
+Licence      : LGPL
+--------------------------------------------------------------------------
+
+1. Purpose
+
+Scalar model problems with an explicit and an implicit part, integrated by
+the real ODESolvers IMEX driver (run_imex) through the ODESolvers_RHS,
+ODESolvers_ImplicitRHS and ODESolvers_ImplicitStep groups. Every cell is an
+independent copy of each problem; cell i (x in [i, i+1), xmin = 0, dx = 1)
+uses entry i of the parameter arrays, so one run covers up to 8 stiffness
+values. At the last iteration the thorn prints one "RESULT" line per problem
+and cell with the error against the exact solution (%.17e).
+
+Problems (as in research/decisions/gpu4/integrator-check/model_tests.py):
+  PR    Prothero-Robinson y' = lam (y - phi(t)) + phi'(t), phi = sin(t + pi/4);
+        F = phi'(t), G = lam (y - phi(t)). Exact y = phi.
+  KAPS  y1' = -(2 + 1/eps) y1 + y2^2/eps, y2' = y1 - y2 (1 + y2);
+        F = (-2 y1, y1 - y2 (1 + y2)), G = (-(y1 - y2^2)/eps, 0).
+        Exact y1 = exp(-2t), y2 = exp(-t).
+  BE    Resistive Maxwell Fourier mode B' = -ikE, E' = -ikB - sigma (E - vB);
+        F = (-ikE, -ikB), G = (0, -sigma (E - vB)); complex B, E stored as
+        real and imaginary parts. "be" starts on the slow eigenvector
+        (prepared), "beu" at E = vB + 1 (unprepared).
+
+CPU check: the evolution kernels are device loops, the initial data and the
+result printout are host loops.

@@ -10,10 +10,25 @@ extern "C" void ODESolvers_InitConstants(CCTK_ARGUMENTS) {
   *do_substeps = 0;
 
   // Publish the active RK stage count for the subcycling band machinery
-  // (read by CarpetX::build_bands and the recovery path).
-  CarpetX::ghext->num_rk_stages =
-      (CCTK_EQUALS(method, "SSPRK3") || CCTK_EQUALS(method, "IMEX32L")) ? 3
-                                                                        : 4;
+  // (read by CarpetX::build_bands and the recovery path, only under
+  // Driver::use_subcycling). IMEX methods take it from their tableau.
+  const imex_tableau_t *const imex = imex_tableau_for_method(method);
+  const int nstages = imex                           ? imex->nstages
+                      : CCTK_EQUALS(method, "SSPRK3") ? 3
+                                                      : 4;
+  // The subcycling driver has no stage loop wider than its bands
+  // (CarpetX::max_num_rk_stages) and no ARK436L2SA branch (gpu4 ledger K009).
+  if (use_subcycling && CCTK_EQUALS(method, "ARK436L2SA"))
+    CCTK_VERROR("ODESolvers::method = \"%s\" (%d stages) is not supported "
+                "with Driver::use_subcycling; it runs on the unigrid driver "
+                "only",
+                method, nstages);
+  // The light stage base is implemented in the unigrid IMEX driver only.
+  if (use_subcycling && CCTK_EQUALS(imex_stage_base_poststep, "light"))
+    CCTK_ERROR("ODESolvers::imex_stage_base_poststep = \"light\" is not "
+               "supported with Driver::use_subcycling; it runs on the "
+               "unigrid driver only");
+  CarpetX::ghext->num_rk_stages = nstages;
 }
 
 extern "C" void ODESolvers_Solve(CCTK_ARGUMENTS) {
@@ -195,6 +210,19 @@ extern "C" void ODESolvers_Solve(CCTK_ARGUMENTS) {
     fks.reserve(nstages);
     gks.reserve(nstages);
 
+    // imex_stage_base_poststep = "light" (gpu4 D1, ledger K014(2)): before an
+    // implicit solve (a_imp[s][s] != 0) the stage base runs
+    // ODESolvers_PreImplicitStep instead of ODESolvers_PostStep. That group
+    // only syncs var and applies its outer boundary conditions and prepares
+    // linear inputs (no primitive recovery). The solve still reads the
+    // dependents of var (e.g. the HydroBaseX primitives as its seed), so the
+    // stage base keeps them valid with the values of the previous stage
+    // instead of invalidating them; the implicit step invalidates them as
+    // usual, and the PostStep that follows it recomputes them. Between
+    // define_stage_base and the implicit step only ODESolvers_PreImplicitStep
+    // and ODESolvers_ImplicitStep run, so the stale-but-valid window is
+    // confined to those two groups.
+    const bool light_base = CCTK_EQUALS(imex_stage_base_poststep, "light");
     const auto define_stage_base = [&](const int stage) {
       vector<CCTK_REAL> factors;
       vector<const statecomp_t *> srcs;
@@ -215,7 +243,8 @@ extern "C" void ODESolvers_Solve(CCTK_ARGUMENTS) {
       statecomp_t::lincomb(var, 0.0, factors, srcs, make_valid_int());
       var.check_valid(make_valid_int(),
                       "ODESolvers after defining IMEX stage base");
-      mark_invalid(dep_groups);
+      if (!(light_base && a_imp.at(stage).at(stage) != 0))
+        mark_invalid(dep_groups);
     };
 
     for (int stage = 0; stage < nstages; ++stage) {
@@ -225,19 +254,29 @@ extern "C" void ODESolvers_Solve(CCTK_ARGUMENTS) {
       const CCTK_REAL c_exp = tableau.c_exp.at(stage);
       *const_cast<CCTK_REAL *>(&cctkGH->cctk_time) = old_time + c_imp * dt;
       // A type-A tableau (c_imp[0] != 0) also solves at its first stage.
+      const CCTK_REAL diag = a_imp.at(stage).at(stage);
       if (stage > 0 || c_imp != 0) {
         if (stage > 0)
           define_stage_base(stage);
-        CallScheduleGroup(cctkGH, "ODESolvers_PostStep");
+        if (light_base && diag != 0) {
+          CallScheduleGroup(cctkGH, "ODESolvers_PreImplicitStep");
+          var.check_valid(make_valid_all(),
+                          "ODESolvers after calling ODESolvers_PreImplicitStep "
+                          "(imex_stage_base_poststep = \"light\": the group "
+                          "must sync and apply outer boundary conditions to "
+                          "every group of the state vector)");
+        } else {
+          CallScheduleGroup(cctkGH, "ODESolvers_PostStep");
+        }
       }
 
-      const CCTK_REAL diag = a_imp.at(stage).at(stage);
       statecomp_t g;
       if (diag == 0) {
         calcimplicitrhs(stage + 1);
         g = copy_state(rhs, make_valid_int());
       } else {
-        // PostStep has just made var valid everywhere. A copy of var shares
+        // PostStep (or PreImplicitStep) has just made var valid everywhere.
+        // A copy of var shares
         // var's validity bookkeeping (see statecomp_t::copy), so copy
         // everywhere to keep var valid for the following calls.
         const auto base = copy_state(var, make_valid_all());
@@ -641,6 +680,12 @@ extern "C" void ODESolvers_Solve(CCTK_ARGUMENTS) {
   } else if (CCTK_EQUALS(method, "IMEX122") ||
              CCTK_EQUALS(method, "Implicit Euler")) {
     run_imex(imex122);
+
+  } else if (CCTK_EQUALS(method, "ARK436L2SA")) {
+    // 6 stages: the largest lincomb is the final update with
+    // 1 + 5 + 5 = 11 nonzero sources (b[1] = 0); statecomp_t::lincomb
+    // supports 16 (solve.cxx).
+    run_imex(imex_ark436l2sa);
 
   } else {
     assert(0);

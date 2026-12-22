@@ -119,6 +119,13 @@ extern "C" void ODESolvers_Solve_Subcycling(CCTK_ARGUMENTS) {
     expected_stages = 4;
   else if (CCTK_EQUALS(method, "SSPRK3") || CCTK_EQUALS(method, "IMEX32L"))
     expected_stages = 3;
+  else if (CCTK_EQUALS(method, "ARK436L2SA"))
+    // 6 stages exceed the subcycling bands (max_num_rk_stages); this driver
+    // has no run_imex branch for it (gpu4 ledger K009). Also refused at WRAGH
+    // by ODESolvers_InitConstants; this catches steering.
+    CCTK_VERROR("ODESolvers::method = \"%s\" is not supported with "
+                "Driver::use_subcycling; it runs on the unigrid driver only",
+                method);
   else
     CCTK_VERROR("ODESolvers::method = \"%s\" is not supported with "
                 "Driver::use_subcycling",

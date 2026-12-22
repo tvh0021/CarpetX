@@ -1,0 +1,27 @@
+# Parameter definitions for thorn TestODESolversIMEX
+# Entry i of each array is used by cell i (see README).
+
+CCTK_REAL pr_lambda[8] "Prothero-Robinson stiffness lambda per cell"
+{
+  *:* :: ""
+} -1.0
+
+CCTK_REAL kaps_eps[8] "Kaps stiffness parameter eps per cell"
+{
+  (0:* :: ""
+} 1.0
+
+CCTK_REAL be_sigma[8] "Resistive Maxwell mode conductivity sigma per cell"
+{
+  0:* :: ""
+} 0.0
+
+CCTK_REAL be_k "Resistive Maxwell mode wave number"
+{
+  *:* :: ""
+} 6.283185307179586
+
+CCTK_REAL be_v "Resistive Maxwell mode drift speed (ideal limit E = v B)"
+{
+  *:* :: ""
+} 0.5

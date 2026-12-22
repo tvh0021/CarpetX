@@ -13,6 +13,69 @@ extern "C" CCTK_REAL ODESolvers_ProvideStepDeltaTime() {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+const imex_tableau_t *imex_tableau_for_method(const char *const method) {
+  if (CCTK_EQUALS(method, "IMEX42L"))
+    return &imex42l;
+  if (CCTK_EQUALS(method, "IMEX32L"))
+    return &imex32l;
+  if (CCTK_EQUALS(method, "IMEX122") || CCTK_EQUALS(method, "Implicit Euler"))
+    return &imex122;
+  if (CCTK_EQUALS(method, "ARK436L2SA"))
+    return &imex_ark436l2sa;
+  return nullptr;
+}
+
+namespace {
+const imex_tableau_t &active_imex_tableau(const char *const caller) {
+  DECLARE_CCTK_PARAMETERS;
+  const imex_tableau_t *const tableau = imex_tableau_for_method(method);
+  if (!tableau)
+    CCTK_VERROR("%s: ODESolvers::method = \"%s\" is not an IMEX method", caller,
+                method);
+  return *tableau;
+}
+
+int checked_imex_stage(const imex_tableau_t &tableau, const CCTK_INT stage,
+                       const char *const caller) {
+  if (stage < 0 || stage >= tableau.nstages)
+    CCTK_VERROR("%s: stage %d is out of range [0, %d)", caller, int(stage),
+                tableau.nstages);
+  return stage;
+}
+} // namespace
+
+// Tableau facts of the active IMEX method (ODESolvers::method), exported as
+// aliased functions so that client thorns hold no copies (gpu4 ledger K003).
+// Stage indices are 0-based. See interface.ccl.
+
+extern "C" CCTK_INT ODESolvers_ProvideIMEXNumStages() {
+  DECLARE_CCTK_PARAMETERS;
+  const imex_tableau_t *const tableau = imex_tableau_for_method(method);
+  return tableau ? tableau->nstages : 0;
+}
+
+extern "C" CCTK_INT ODESolvers_ProvideIMEXFirstStageExplicit() {
+  DECLARE_CCTK_PARAMETERS;
+  const imex_tableau_t *const tableau = imex_tableau_for_method(method);
+  return tableau && tableau->a_imp[0][0] == 0;
+}
+
+extern "C" CCTK_REAL ODESolvers_ProvideIMEXImplicitWeight(const CCTK_INT stage) {
+  const char *const caller = "ODESolvers_IMEXImplicitWeight";
+  const imex_tableau_t &tableau = active_imex_tableau(caller);
+  return tableau.b_imp[checked_imex_stage(tableau, stage, caller)];
+}
+
+extern "C" CCTK_REAL
+ODESolvers_ProvideIMEXImplicitDiagonal(const CCTK_INT stage) {
+  const char *const caller = "ODESolvers_IMEXImplicitDiagonal";
+  const imex_tableau_t &tableau = active_imex_tableau(caller);
+  const int i = checked_imex_stage(tableau, stage, caller);
+  return tableau.a_imp[i][i];
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 // Initialize the temporary mfab mechanism
 void statecomp_t::init_tmp_mfabs() {
   assert(CarpetX::active_levels);
