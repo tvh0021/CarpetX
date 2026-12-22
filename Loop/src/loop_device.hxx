@@ -172,17 +172,22 @@ public:
   loop_mixpn_device(const vect<int, dim> &group_nghostzones, const int ord, const F &f) const {
     vect<int, dim> bnd_min, bnd_max;
     boundary_box<CI, CJ, CK>(group_nghostzones, bnd_min, bnd_max);
-    vect<int, dim> imin_int, imax_int;
-    vect<int, dim> imin_all, imax_all;
-    box_int<CI, CJ, CK>(group_nghostzones, imin_int, imax_int);
-    box_all<CI, CJ, CK>(group_nghostzones, imin_all, imax_all);
+    vect<int, dim> all_min, all_max, int_min, int_max;
+    domain_boxes<CI, CJ, CK>(group_nghostzones, all_min, all_max, int_min,
+                             int_max);
 
     constexpr vect<int, dim> facetype{CI, CJ, CK};
 
+    // Extend the interior of the whole component by ord and only then clip to
+    // the current tile. Extending a tile's own box would make neighbouring
+    // tiles visit the same points, which is a race between threads.
+    using std::max, std::min;
     vect<int, dim> imin, imax;
     for (int d = 0; d < dim; ++d) {
-      imin[d] = facetype[d] ? imin_all[d] : imin_int[d] - ord;
-      imax[d] = facetype[d] ? imax_all[d] : imax_int[d] + ord;
+      imin[d] = max(
+          facetype[d] ? all_min[d] : max(all_min[d], int_min[d] - ord), tmin[d]);
+      imax[d] = min(
+          facetype[d] ? all_max[d] : min(all_max[d], int_max[d] + ord), tmax[d]);
     }
     loop_box_device<CI, CJ, CK, VS, N, NT>(bnd_min, bnd_max, imin, imax, f);
   }
