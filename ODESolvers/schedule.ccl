@@ -2,11 +2,13 @@
 
 STORAGE: do_substeps
 
-SCHEDULE ODESolvers_CheckImexParams AT CCTK_PARAMCHECK
-{
-  LANG: C
-  OPTIONS: global
-} "gpu4 A0/D1: refuse imex_stage_base_poststep = light with an explicit method"
+if (!CCTK_EQUALS(imex_stage_base_poststep, "full")) {
+  SCHEDULE ODESolvers_CheckImexParams AT CCTK_PARAMCHECK
+  {
+    LANG: C
+    OPTIONS: global
+  } "gpu4 A0/D1: refuse imex_stage_base_poststep = light with an explicit method"
+}
 
 SCHEDULE ODESolvers_InitConstants AT WRAGH
 {
