@@ -726,6 +726,7 @@ CarpetX/TestLoopX
 CarpetX/TestNorms
 CarpetX/TestODESolvers
 CarpetX/TestODESolvers2
+CarpetX/TestODESolversIMEX
 CarpetX/TestOutput
 CarpetX/TestProlongate
 CarpetX/TestStorageKeyword
