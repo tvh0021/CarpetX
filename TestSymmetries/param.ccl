@@ -1,1 +1,5 @@
 # Parameter definitions for thorn TestSymmetries
+
+BOOLEAN test_periodic_jump "Test the ghost points of a field that jumps across the periodic boundary; all directions must be periodic"
+{
+} "no"

@@ -1,7 +1,9 @@
 #include "fillpatch.hxx"
 #include "schedule.hxx"
 
+#include <cstddef>
 #include <utility>
+#include <vector>
 
 #include <AMReX_FillPatchUtil.H>
 #include <AMReX_MultiFabUtil.H>
@@ -28,6 +30,41 @@ using namespace amrex::detail;
 // Coroutines were popularized in the "Modula" language in the 1980s.
 // Welcome to the future, C++, you're only 40 years behind.
 
+// Fill the ghosts of a field with shared points on a periodic domain.
+//
+// The two copies of a point on a periodic boundary are separate values (see
+// FillPatch_Sync). A ghost point can lie on such a boundary plane in one
+// direction and outside the domain in another; both copies are then valid
+// sources for it, and one FillBoundary with the full periodicity picks either
+// (on GPUs a different one from run to run). If it picks the opposite side's
+// copy, the two copies feed each other and their difference grows from
+// rounding. So shift only along the directions in which the ghost point lies
+// outside the domain: fill once for every subset of the periodic directions,
+// larger subsets first, and the last fill that reaches a point is the one for
+// exactly those directions. Directions in which the field is cell centred have
+// no shared points and are always shifted; a face-centred field needs two
+// fills, an edge-centred one four and a vertex-centred one eight.
+static void FillPeriodicGhosts(MultiFab &mfab, const Geometry &geom) {
+  std::vector<int> dirs; // periodic directions with shared points
+  for (int d = 0; d < 3; ++d)
+    if (geom.isPeriodic(d) && mfab.ixType().nodeCentered(d))
+      dirs.push_back(d);
+  const int nsubsets = 1 << dirs.size();
+  for (int size = dirs.size(); size >= 0; --size)
+    for (int subset = 0; subset < nsubsets; ++subset) {
+      IntVect period = geom.periodicity().intVect();
+      int count = 0;
+      for (std::size_t n = 0; n < dirs.size(); ++n)
+        if (subset & (1 << n))
+          ++count;
+        else
+          period[dirs[n]] = 0;
+      if (count == size)
+        mfab.FillBoundary(0, mfab.nComp(), mfab.nGrowVect(),
+                          Periodicity(period));
+    }
+}
+
 void FillPatch_Sync(task_manager &tasks2,
                     const GHExt::PatchData::LevelData::GroupData &groupdata,
                     MultiFab &mfab, const Geometry &geom) {
@@ -41,25 +78,17 @@ void FillPatch_Sync(task_manager &tasks2,
   // On a periodic domain, the two copies of a point on the periodic boundary
   // are not reconciled: a field that is not periodic, such as a vector
   // potential with a linear part for a mean magnetic field, differs there on
-  // purpose, and one value would erase that jump. The ghosts are then filled
-  // across the periodic boundary, and finally again from the neighbouring
-  // boxes on the same side, so that a ghost point lying on a periodic
-  // boundary plane takes its own side's copy rather than the opposite side's
-  // image; otherwise the two copies on that plane feed each other and drift
-  // apart. That last fill uses unshifted boxes only, so ghost points that also
-  // lie outside the domain along a second periodic direction (edge and corner
-  // strips) keep the value of the periodic fill, as before this change.
+  // purpose, and one value would erase that jump. FillPeriodicGhosts then
+  // fills the ghosts so that a ghost point on a periodic boundary plane takes
+  // its own side's copy.
   const bool seam_exempt = geom.isAnyPeriodic() && !mfab.is_cell_centered();
   mfab.FillBoundaryAndSync_nowait(0, mfab.nComp(), mfab.nGrowVect(),
                                   seam_exempt ? Periodicity::NonPeriodic()
                                               : geom.periodicity());
   tasks2.submit_serially([&groupdata, &mfab, &geom, seam_exempt]() {
     mfab.FillBoundaryAndSync_finish();
-    if (seam_exempt) {
-      mfab.FillBoundary(0, mfab.nComp(), mfab.nGrowVect(), geom.periodicity());
-      mfab.FillBoundary(0, mfab.nComp(), mfab.nGrowVect(),
-                        Periodicity::NonPeriodic());
-    }
+    if (seam_exempt)
+      FillPeriodicGhosts(mfab, geom);
     groupdata.apply_boundary_conditions(mfab);
   });
 }
@@ -110,12 +139,8 @@ void FillPatch_Prolongate(
       tasks2.submit_serially([&groupdata, &mfab, &fgeom, seam_exempt]() {
         mfab.FillBoundaryAndSync_finish();
         // As in FillPatch_Sync
-        if (seam_exempt) {
-          mfab.FillBoundary(0, mfab.nComp(), mfab.nGrowVect(),
-                            fgeom.periodicity());
-          mfab.FillBoundary(0, mfab.nComp(), mfab.nGrowVect(),
-                            Periodicity::NonPeriodic());
-        }
+        if (seam_exempt)
+          FillPeriodicGhosts(mfab, fgeom);
         groupdata.apply_boundary_conditions(mfab);
       });
     }
@@ -223,16 +248,10 @@ void FillPatch_Prolongate(
         // values and the fluxes stop telescoping across it. This only
         // rewrites ghosts: the valid points were reconciled in tasks2, and
         // finer levels have already copied them, so they must not change
-        // here.
+        // here. A ghost point on a periodic boundary plane takes its own
+        // side's copy, as in FillPatch_Sync.
         if (fgeom.isAnyPeriodic())
-          mfab.FillBoundary(0, mfab.nComp(), mfab.nGrowVect(),
-                            fgeom.periodicity());
-        // Then refill from the same-side neighbours, as in FillPatch_Sync, so
-        // that a ghost point on a periodic boundary plane takes its own side's
-        // copy (edge and corner strips excepted, see FillPatch_Sync).
-        if (fgeom.isAnyPeriodic() && !mfab.is_cell_centered())
-          mfab.FillBoundary(0, mfab.nComp(), mfab.nGrowVect(),
-                            Periodicity::NonPeriodic());
+          FillPeriodicGhosts(mfab, fgeom);
 
         // Apply symmetry and boundary conditions
         groupdata.apply_boundary_conditions(mfab);

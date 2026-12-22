@@ -305,4 +305,77 @@ extern "C" void TestSymmetries_CheckFinalize(CCTK_ARGUMENTS) {
     CCTK_VERROR("Grid function symmetry check failed");
 }
 
+// Ghost points of a field that jumps across the periodic boundary, such as a
+// vector potential with a linear part. The two copies of a point on the
+// boundary then differ, and a ghost point on a boundary plane must take the
+// copy of its own side: it is shifted only along the directions in which it
+// lies outside the domain. The field is x + 2 y + 4 z on the domain [-1; +1].
+
+namespace {
+CCTK_DEVICE CCTK_HOST CCTK_REAL
+jump_value(const vect<CCTK_REAL, Loop::dim> &x) {
+  CCTK_REAL value = 0;
+  for (int d = 0; d < Loop::dim; ++d) {
+    const CCTK_REAL eps = 1.0e-10;
+    const CCTK_REAL y = x[d] < -1 - eps  ? x[d] + 2
+                        : x[d] > 1 + eps ? x[d] - 2
+                                         : x[d];
+    value += (1 << d) * y;
+  }
+  return value;
+}
+} // namespace
+
+extern "C" void TestSymmetries_JumpInit(CCTK_ARGUMENTS) {
+  DECLARE_CCTK_ARGUMENTSX_TestSymmetries_JumpInit;
+  DECLARE_CCTK_PARAMETERS;
+
+  if (!get_parameter("periodic", "CarpetX") ||
+      !get_parameter("periodic_x", "CarpetX") ||
+      !get_parameter("periodic_y", "CarpetX") ||
+      !get_parameter("periodic_z", "CarpetX"))
+    CCTK_ERROR("test_periodic_jump needs a domain that is periodic in all "
+               "directions");
+  map_all_centerings_all_parities<Loop::where_t::interior>(
+      cctkGH,
+      [] CCTK_DEVICE(const auto &p, const auto &centering, const auto &parity,
+                     auto &var, const auto &value)
+          CCTK_ATTRIBUTE_ALWAYS_INLINE { var = jump_value(p.X); });
+}
+
+extern "C" void TestSymmetries_JumpSync(CCTK_ARGUMENTS) {
+  DECLARE_CCTK_ARGUMENTSX_TestSymmetries_JumpSync;
+  DECLARE_CCTK_PARAMETERS;
+
+  // Do nothing
+}
+
+extern "C" void TestSymmetries_JumpCheck(CCTK_ARGUMENTS) {
+  DECLARE_CCTK_ARGUMENTSX_TestSymmetries_JumpCheck;
+  DECLARE_CCTK_PARAMETERS;
+
+  int local_check = 0;
+  map_all_centerings_all_parities<Loop::where_t::everywhere>(
+      cctkGH, [=, local_check_ptr = &local_check] CCTK_DEVICE(
+                  const auto &p, const auto &centering, const auto &parity,
+                  auto &var, const auto &value) CCTK_ATTRIBUTE_ALWAYS_INLINE {
+        using std::abs;
+        const CCTK_REAL expected = jump_value(p.X);
+        if (abs(var - expected) >
+            100 * std::numeric_limits<CCTK_REAL>::epsilon()) {
+#if !defined __CUDACC__ && !defined __HIPCC__ && !defined SYCL_LANGUAGE_VERSION
+          CCTK_VERROR("Ghost point took the wrong copy of a periodic boundary "
+                      "point: I=[%d,%d,%d] X=[%g,%g,%g] centering=[%d,%d,%d] "
+                      "var=%.17g expected=%.17g",
+                      p.I[0], p.I[1], p.I[2], p.X[0], p.X[1], p.X[2],
+                      centering[0], centering[1], centering[2], var, expected);
+#endif
+          *local_check_ptr = 1;
+        }
+      });
+  if (local_check)
+    CCTK_VERROR(
+        "Ghost point took the wrong copy of a periodic boundary point");
+}
+
 } // namespace TestSymmetries

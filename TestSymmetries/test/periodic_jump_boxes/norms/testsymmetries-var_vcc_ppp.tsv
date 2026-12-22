@@ -1,0 +1,2 @@
+# 1:iteration	2:time	3:testsymmetries::var_vcc_ppp.min	4:testsymmetries::var_vcc_ppp.max	5:testsymmetries::var_vcc_ppp.sum	6:testsymmetries::var_vcc_ppp.avg	7:testsymmetries::var_vcc_ppp.stddev	8:testsymmetries::var_vcc_ppp.volume	9:testsymmetries::var_vcc_ppp.L1norm	10:testsymmetries::var_vcc_ppp.L2norm	11:testsymmetries::var_vcc_ppp.maxabs
+0	0.0000000000000000e+00	-6.6250000000000000e+00	6.6250000000000000e+00	0.0000000000000000e+00	0.0000000000000000e+00	2.6413183261394297e+00	8.0000000000000000e+00	2.2050781250000000e+00	2.6413183261394297e+00	6.6250000000000000e+00
