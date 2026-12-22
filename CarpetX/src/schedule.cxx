@@ -1988,7 +1988,8 @@ int Evolve(tFleshConfig *config) {
       cctkGH->cctk_timefac = ghext->use_subcycling ? (1 << min_level) : 1;
       cctkGH->cctk_time =
           ghext->use_subcycling
-              ? cctkGH->cctk_delta_time * double(level_iteration)
+              ? cctk_initial_time +
+                    cctkGH->cctk_delta_time * double(level_iteration)
               : cctkGH->cctk_time + cctkGH->cctk_delta_time;
 
       CCTK_Traverse(cctkGH, "CCTK_PRESTEP");
