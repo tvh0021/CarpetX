@@ -321,6 +321,24 @@ struct carpetx_openpmd_t {
     }
   };
 
+  // The index box in which a subcycling band is stored: the level's domain,
+  // extended where the band reaches beyond it across a periodic boundary. This
+  // is the same on all processes.
+  static box_t<int, 3> band_frame(const box_t<int, 3> &idomain,
+                                  const amrex::MultiFab &band) {
+    const amrex::Box bounds = band.boxArray().minimalBox();
+    box_t<int, 3> frame = idomain;
+    for (int d = 0; d < 3; ++d) {
+      frame.lo[d] = std::min(frame.lo[d], bounds.smallEnd(d));
+      frame.hi[d] = std::max(frame.hi[d], bounds.bigEnd(d) + 1);
+    }
+    return frame;
+  }
+
+  // Mesh attribute with the lower corner (x, y, z) of `band_frame`. Only
+  // written if the frame is larger than the domain.
+  static constexpr const char *band_frame_attr = "bandFrameLower";
+
   template <typename T, typename I, std::size_t D> struct level_t {
     box_t<T, D> rdomain;
     Arith::vect<bool, D> is_cell_centred;
@@ -1107,7 +1125,7 @@ void carpetx_openpmd_t::InputOpenPMD(const cGH *const cctkGH,
           } // for tl
 
           // Subcycling consumer bands (see OutputOpenPMD): zero-ghost MultiFabs
-          // sharing the level's idomain frame. Guard on mesh existence so
+          // in the level's index space. Guard on mesh existence so
           // synchronized/old checkpoints leave the rebuilt band untouched.
           {
             const auto read_band = [&](amrex::MultiFab *const band,
@@ -1136,6 +1154,17 @@ void carpetx_openpmd_t::InputOpenPMD(const cGH *const cctkGH,
               }
               assert(int(record_components.size()) == numvars);
 
+              // The band is stored in the level's domain unless it reaches
+              // beyond it (see OutputOpenPMD)
+              Arith::vect<int, 3> frame_lo = idomain.lo;
+              if (mesh.containsAttribute(band_frame_attr)) {
+                const auto lo = mesh.getAttribute(band_frame_attr)
+                                    .get<std::vector<std::int64_t> >();
+                assert(lo.size() == 3);
+                for (int d = 0; d < 3; ++d)
+                  frame_lo[d] = lo.at(d);
+              }
+
               const int num_local_components = band->local_size();
               for (int local_component = 0;
                    local_component < num_local_components; ++local_component) {
@@ -1149,8 +1178,9 @@ void carpetx_openpmd_t::InputOpenPMD(const cGH *const cctkGH,
                     .hi = {fabbox.bigEnd(0) + 1, fabbox.bigEnd(1) + 1,
                            fabbox.bigEnd(2) + 1}};
 
+                assert(all(box.lo >= frame_lo));
                 const openPMD::Offset start =
-                    to_vector(reversed(box.lo - idomain.lo));
+                    to_vector(reversed(box.lo - frame_lo));
                 const openPMD::Extent count = to_vector(reversed(box.shape()));
                 const int np = box.size();
                 assert(int(count.at(0) * count.at(1) * count.at(2)) == np);
@@ -1877,8 +1907,9 @@ void carpetx_openpmd_t::OutputOpenPMD(const cGH *const cctkGH,
 
           // Subcycling consumer bands: zero-ghost MultiFabs in this level's
           // index space, so they share the level's idomain frame and dataset
-          // extent and write a sparse subset of chunks. Geometry is rebuilt on
-          // recovery; we serialize only the data, namespaced by a band tag.
+          // extent (unless they reach beyond the domain, see band_frame) and
+          // write a sparse subset of chunks. Geometry is rebuilt on recovery;
+          // we serialize only the data, namespaced by a band tag.
           if (write_bands) {
             const auto write_band = [&](const amrex::MultiFab *const band,
                                         const band_kind kind, const int stage) {
@@ -1905,7 +1936,22 @@ void carpetx_openpmd_t::OutputOpenPMD(const cGH *const cctkGH,
               mesh.setGridSpacing(to_vector<CCTK_REAL>(reversed(
                   fmap([](auto x, auto y) { return x / CCTK_REAL(y); },
                        rdomain.hi - rdomain.lo, idomain.shape() - 1))));
-              mesh.setGridGlobalOffset(to_vector<double>(reversed(rdomain.lo)));
+              // A band can reach beyond a periodic boundary. Store it in a
+              // larger frame then, and say where the frame begins.
+              const box_t<int, 3> frame = band_frame(idomain, *band);
+              const bool extends_domain = frame != idomain;
+              Arith::vect<CCTK_REAL, 3> frame_xlo = rdomain.lo;
+              if (extends_domain) {
+                for (int d = 0; d < 3; ++d)
+                  frame_xlo[d] += (frame.lo[d] - idomain.lo[d]) * dx[d];
+                mesh.setAttribute(band_frame_attr,
+                                  std::vector<std::int64_t>{
+                                      frame.lo[0], frame.lo[1], frame.lo[2]});
+              }
+              const openPMD::Extent band_extent =
+                  to_vector(reversed(frame.shape()));
+              const openPMD::Dataset band_dataset(datatype, band_extent);
+              mesh.setGridGlobalOffset(to_vector<double>(reversed(frame_xlo)));
               mesh.setGridUnitSI(Unit::length);
               mesh.setTimeOffset(CCTK_REAL(0));
 
@@ -1923,7 +1969,7 @@ void carpetx_openpmd_t::OutputOpenPMD(const cGH *const cctkGH,
               }
               assert(int(record_components.size()) == numvars);
               for (int vi = 0; vi < numvars; ++vi)
-                record_components.at(vi).resetDataset(dataset);
+                record_components.at(vi).resetDataset(band_dataset);
 
               const int num_local_components = band->local_size();
               for (int local_component = 0;
@@ -1939,12 +1985,12 @@ void carpetx_openpmd_t::OutputOpenPMD(const cGH *const cctkGH,
                            fabbox.bigEnd(2) + 1}};
 
                 const openPMD::Offset start =
-                    to_vector(reversed(box.lo - idomain.lo));
+                    to_vector(reversed(box.lo - frame.lo));
                 const openPMD::Extent count = to_vector(reversed(box.shape()));
                 const int np = box.size();
                 assert(int(count.at(0) * count.at(1) * count.at(2)) == np);
                 for (int d = 0; d < 3; ++d)
-                  assert(start.at(d) + count.at(d) <= extent.at(d));
+                  assert(start.at(d) + count.at(d) <= band_extent.at(d));
 
                 const amrex::FArrayBox &fab = (*band)[component];
                 for (int vi = 0; vi < numvars; ++vi) {
