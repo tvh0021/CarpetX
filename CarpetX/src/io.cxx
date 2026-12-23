@@ -680,12 +680,19 @@ int postponed_checkpoint_iteration = -1;
 // the run does not reflux: the coarse fluxes that refluxing needs are not in
 // the checkpoint.
 bool CheckpointIsComplete() {
+  DECLARE_CCTK_PARAMETERS;
   const int ntimes = num_level_times();
-  return ntimes == 1 || (ntimes == 2 && !any_group_is_refluxed());
+  // Silo checkpoints of the time interpolation data are not tested
+  return ntimes == 1 || (ntimes == 2 && !any_group_is_refluxed() &&
+                         !CCTK_EQUALS(checkpoint_method, "silo"));
 }
 
 // Why CheckpointIsComplete is false, as the end of a sentence
 const char *WhyCheckpointIsIncomplete() {
+  DECLARE_CCTK_PARAMETERS;
+  if (CCTK_EQUALS(checkpoint_method, "silo"))
+    return "a Silo checkpoint is written only when all refinement levels are "
+           "aligned";
   return any_group_is_refluxed()
              ? "a run that refluxes can only continue from a checkpoint at "
                "which all refinement levels are aligned"

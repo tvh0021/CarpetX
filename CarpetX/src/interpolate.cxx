@@ -883,8 +883,9 @@ void CarpetX::InterpolationSetup::Interpolate(
                   MPI_MAX, comm);
     const double min_iteration_used = -global_iteration_used[0];
     const double max_iteration_used = +global_iteration_used[1];
-    // Did two (or one) ranks use different iterations?
-    if (max_iteration_used != min_iteration_used) {
+    // Did two (or one) ranks use different iterations? Without any points,
+    // the minimum is +infinity and the maximum -infinity.
+    if (max_iteration_used > min_iteration_used) {
       CCTK_VERROR("Interpolation in time required when interpolating %s at "
                   "iteration %d: the points lie on refinement levels that are "
                   "at different times. With subcycling, interpolate only at "
