@@ -682,6 +682,8 @@ void CarpetX::InterpolationSetup::Interpolate(
     givis.at(v) = {gi, vi};
   }
 
+  rat64 min_level_iteration_used = -1;
+  rat64 max_level_iteration_used = -1;
   for (const auto &patchdata : ghext->patchdata) {
     const int patch = patchdata.patch;
     for (const auto &leveldata : patchdata.leveldata) {
@@ -709,6 +711,17 @@ void CarpetX::InterpolationSetup::Interpolate(
         const int np = pti.numParticles();
         const auto &particles = pti.GetArrayOfStructs();
 
+        if (np > 0) {
+          min_level_iteration_used =
+              min_level_iteration_used != -1
+                  ? std::min(min_level_iteration_used, leveldata.iteration)
+                  : leveldata.iteration;
+          max_level_iteration_used =
+              max_level_iteration_used != -1
+                  ? std::max(max_level_iteration_used, leveldata.iteration)
+                  : leveldata.iteration;
+        }
+
         std::vector<std::vector<CCTK_REAL> > varresults(nvars);
 
         // TODO: Don't re-calculate interpolation coefficients for each
@@ -717,6 +730,7 @@ void CarpetX::InterpolationSetup::Interpolate(
           const int gi = givis.at(v).gi;
           const int vi = givis.at(v).vi;
           const auto &restrict groupdata = *leveldata.groupdata.at(gi);
+          assert(!groupdata.mfab.empty());
           const int centering = groupdata.indextype[0] * 0b100 +
                                 groupdata.indextype[1] * 0b010 +
                                 groupdata.indextype[2] * 0b001;
@@ -853,8 +867,34 @@ void CarpetX::InterpolationSetup::Interpolate(
     }
   }
 
-  // Collect particles back
   const MPI_Comm comm = amrex::ParallelDescriptor::Communicator();
+
+  // check if interpolation in time (unsupported) would be needed
+  if (ghext->use_subcycling) {
+    const double local_iteration_used[2] = {
+        min_level_iteration_used != -1
+            ? -double(min_level_iteration_used)
+            : -std::numeric_limits<double>::infinity(),
+        max_level_iteration_used != -1
+            ? +double(max_level_iteration_used)
+            : -std::numeric_limits<double>::infinity()};
+    double global_iteration_used[2] = {0.};
+    MPI_Allreduce(local_iteration_used, global_iteration_used, 2, MPI_DOUBLE,
+                  MPI_MAX, comm);
+    const double min_iteration_used = -global_iteration_used[0];
+    const double max_iteration_used = +global_iteration_used[1];
+    // Did two (or one) ranks use different iterations?
+    if (max_iteration_used != min_iteration_used) {
+      CCTK_VERROR("Interpolation in time required when interpolating %s at "
+                  "iteration %d: the points lie on refinement levels that are "
+                  "at different times. With subcycling, interpolate only at "
+                  "iterations at which all levels are aligned",
+                  nvars > 0 ? CCTK_FullVarName(varinds[0]) : "no variable",
+                  cctkGH->cctk_iteration);
+    }
+  }
+
+  // Collect particles back
   const MPI_Datatype datatype = mpi_datatype<CCTK_REAL>::value;
 
   std::vector<int> sendcounts(nprocs);
