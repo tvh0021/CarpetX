@@ -604,6 +604,12 @@ extern std::unique_ptr<GHExt> ghext;
 // false, the fine consumer bands hold mid-cycle state that must be serialized.
 bool all_levels_synchronized();
 
+// True iff any group is refluxed. Refluxing a coarse level needs the fluxes of
+// its current time step, which are not evolved variables and usually not in the
+// checkpoint. A run that refluxes can therefore only continue from a checkpoint
+// at which all levels are synchronized.
+bool any_group_is_refluxed();
+
 // Subcycling consumer-band kinds serialized at unsynchronized checkpoints:
 // ks_consumer is the RK stages 0..max_num_rk_stages-1, old_consumer the u(t_n)
 // snapshot.

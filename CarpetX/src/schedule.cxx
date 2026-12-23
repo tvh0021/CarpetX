@@ -1188,6 +1188,7 @@ int Initialise(tFleshConfig *config) {
     // Restore per-level iteration from checkpoint if available,
     // otherwise fall back to the synchronized-state formula.
     const int iteration_ratio = 1 << (ghext->num_levels() - 1);
+    bool old_checkpoint = false;
     active_levels->loop_serially([&](auto &restrict leveldata) {
       const int patch = leveldata.patch;
       const int level = leveldata.level;
@@ -1199,9 +1200,26 @@ int Initialise(tFleshConfig *config) {
       } else {
         // Backward compat: old checkpoint without per-level iteration
         leveldata.iteration = rat64(cctkGH->cctk_iteration) / iteration_ratio;
+        old_checkpoint = true;
       }
     });
     ghext->recovered_level_iterations.clear();
+
+    if (ghext->use_subcycling && old_checkpoint &&
+        cctkGH->cctk_iteration % iteration_ratio != 0)
+      CCTK_VWARN(CCTK_WARN_ALERT,
+                 "The checkpoint at iteration %d does not say at which "
+                 "iteration each refinement level is. With subcycling and %d "
+                 "levels, the levels are aligned every %d iterations. Unless "
+                 "the number of levels changed during the run, this checkpoint "
+                 "was written while the levels were not aligned, and "
+                 "continuing from it gives wrong results",
+                 cctkGH->cctk_iteration, ghext->num_levels(), iteration_ratio);
+    if (!all_levels_synchronized() && any_group_is_refluxed())
+      CCTK_VERROR("The checkpoint at iteration %d was written while the "
+                  "refinement levels were not aligned. A run that refluxes "
+                  "cannot continue from it. Recover from another checkpoint",
+                  cctkGH->cctk_iteration);
 
     active_levels = std::optional<active_levels_t>();
 

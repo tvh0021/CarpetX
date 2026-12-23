@@ -1157,6 +1157,15 @@ bool all_levels_synchronized() {
   return true;
 }
 
+bool any_group_is_refluxed() {
+  for (const auto &patchdata : ghext->patchdata)
+    for (const auto &leveldata : patchdata.leveldata)
+      for (const auto &groupdata : leveldata.groupdata)
+        if (groupdata && groupdata->freg)
+          return true;
+  return false;
+}
+
 std::string subcycling_band_tag(const band_kind kind, const int stage) {
   std::ostringstream buf;
   switch (kind) {

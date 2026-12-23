@@ -17,8 +17,11 @@ void InputSiloGridStructure(cGH *cctkGH, const std::string &input_dir,
 void InputSilo(const cGH *cctkGH, const std::vector<bool> &input_group,
                const std::string &input_dir, const std::string &input_file);
 
+// With `is_checkpoint`, also write the subcycling interpolation bands when the
+// refinement levels are not aligned
 void OutputSilo(const cGH *cctkGH, const std::vector<bool> &output_group,
-                const std::string &output_dir, const std::string &output_file);
+                const std::string &output_dir, const std::string &output_file,
+                bool is_checkpoint = false);
 
 } // namespace CarpetX
 

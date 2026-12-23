@@ -82,6 +82,23 @@ std::string get_simulation_name() {
     name = name.substr(0, last_dot);
   return name;
 }
+
+// Silo files hold only the current time level of each group
+void check_silo_no_multi_tl(const std::vector<bool> &group_mask,
+                            const char *const operation) {
+  for (int gi = 0; gi < CCTK_NumGroups(); ++gi) {
+    if (!group_mask.at(gi) || ghext->globaldata.arraygroupdata.at(gi))
+      continue;
+    const auto &groupdata =
+        *ghext->patchdata.at(0).leveldata.at(0).groupdata.at(gi);
+    if (groupdata.mfab.size() > 1)
+      CCTK_VERROR("Silo %s does not support groups with more than one time "
+                  "level (group \"%s\" has %d time levels). Use \"openpmd\" "
+                  "instead.",
+                  operation, CCTK_FullGroupName(gi),
+                  int(groupdata.mfab.size()));
+  }
+}
 } // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -194,10 +211,27 @@ void RecoverGH(const cGH *restrict cctkGH) {
     return enabled;
   }();
 
+  // Rebuild the consumer-band geometry (deterministic, not serialized) so the
+  // band read below has somewhere to land. All levels exist here, so source
+  // geometry (reads level+1) is valid; build_bands is a no-op for non-evolved
+  // groups.
+  if (ghext->use_subcycling) {
+    for (const auto &patchdata : ghext->patchdata)
+      for (const auto &leveldata : patchdata.leveldata)
+        for (int gi = 0; gi < CCTK_NumGroups(); ++gi) {
+          if (CCTK_GroupTypeI(gi) != CCTK_GF)
+            continue;
+          const auto *const gd = leveldata.groupdata.at(gi).get();
+          if (gd)
+            leveldata.build_bands(*gd);
+        }
+  }
+
   if (CCTK_EQUALS(recover_method, "openpmd")) {
 
 #ifdef HAVE_CAPABILITY_openPMD_api
-    InputOpenPMD(cctkGH, group_enabled, recover_dir, recover_file);
+    InputOpenPMD(cctkGH, group_enabled, recover_dir, recover_file,
+                 TimeLevelMode::All);
 #else
     CCTK_VERROR(
         "CarpetX::recover_method is set to \"openpmd\", but openPMD_api "
@@ -207,6 +241,7 @@ void RecoverGH(const cGH *restrict cctkGH) {
   } else if (CCTK_EQUALS(recover_method, "silo")) {
 
 #ifdef HAVE_CAPABILITY_Silo
+    check_silo_no_multi_tl(group_enabled, "recovery");
     InputSilo(cctkGH, group_enabled, recover_dir, recover_file);
 #else
     CCTK_VERROR("CarpetX::recover_method is set to \"silo\", but Silo "
@@ -610,22 +645,18 @@ namespace {
 // Iteration of the last checkpoint written by this run, or -1
 int last_checkpoint_iteration = -1;
 
-// Iteration at which a checkpoint became due while the levels were not
-// aligned, or -1. The checkpoint is written at the next aligned iteration.
+// Iteration at which a checkpoint became due while no complete checkpoint could
+// be written, or -1. The checkpoint is written at the next iteration at which
+// it is complete.
 int postponed_checkpoint_iteration = -1;
 
-// Whether all levels are at the same time. With subcycling, this holds only
-// once every 2^(levels-1) iterations. In between, continuing the run needs the
-// time interpolation data and the iteration number of each level, neither of
-// which is in the checkpoint file, so that recovering from a checkpoint
-// written there would silently give wrong results.
-bool LevelsAreAligned() {
-  const rat64 iteration = ghext->patchdata.at(0).leveldata.at(0).iteration;
-  for (const auto &patchdata : ghext->patchdata)
-    for (const auto &leveldata : patchdata.leveldata)
-      if (leveldata.iteration != iteration)
-        return false;
-  return true;
+// Whether a checkpoint written now holds everything needed to continue the run.
+// With subcycling, all levels are at the same time only once every
+// 2^(levels-1) iterations. In between, the checkpoint also holds the iteration
+// number of each level and the time interpolation data, but not the coarse
+// fluxes that refluxing needs.
+bool CheckpointIsComplete() {
+  return all_levels_synchronized() || !any_group_is_refluxed();
 }
 } // namespace
 
@@ -675,7 +706,8 @@ void Checkpoint(const cGH *const restrict cctkGH) {
       }
       return enabled;
     }();
-    OutputOpenPMD(cctkGH, checkpoint_group, checkpoint_dir, checkpoint_file);
+    OutputOpenPMD(cctkGH, checkpoint_group, checkpoint_dir, checkpoint_file,
+                  TimeLevelMode::All);
 #else
     // TODO: Check this at paramcheck
     CCTK_VERROR(
@@ -708,7 +740,9 @@ void Checkpoint(const cGH *const restrict cctkGH) {
       }
       return enabled;
     }();
-    OutputSilo(cctkGH, checkpoint_group, checkpoint_dir, checkpoint_file);
+    check_silo_no_multi_tl(checkpoint_group, "checkpoint");
+    OutputSilo(cctkGH, checkpoint_group, checkpoint_dir, checkpoint_file,
+               /*is_checkpoint=*/true);
 #else
     // TODO: Check this at paramcheck
     CCTK_VERROR("CarpetX::checkpoint_method is set to \"silo\", but Silo is "
@@ -820,7 +854,7 @@ extern "C" void CarpetX_Checkpoint(CCTK_ARGUMENTS) {
 
   if (checkpoint_by_iteration || checkpoint_by_walltime ||
       checkpoint_was_postponed) {
-    if (!LevelsAreAligned()) {
+    if (!CheckpointIsComplete()) {
       if (!checkpoint_was_postponed) {
         CCTK_VINFO("Postponing the checkpoint due at iteration %d to the next "
                    "iteration at which all refinement levels are aligned",
@@ -853,7 +887,7 @@ extern "C" void CarpetX_CheckpointTerminate(CCTK_ARGUMENTS) {
   DECLARE_CCTK_PARAMETERS;
 
   if ((checkpoint_on_terminate || postponed_checkpoint_iteration >= 0) &&
-      !LevelsAreAligned()) {
+      !CheckpointIsComplete()) {
     // There is no later iteration to postpone to
     const std::string last_checkpoint =
         last_checkpoint_iteration >= 0
@@ -862,8 +896,8 @@ extern "C" void CarpetX_CheckpointTerminate(CCTK_ARGUMENTS) {
             : std::string("This run has not written any checkpoint");
     CCTK_VWARN(CCTK_WARN_ALERT,
                "NOT writing the %s checkpoint: the run ends at iteration %d, "
-               "where the refinement levels are not aligned, and recovering "
-               "from such a checkpoint would give wrong results. %s. With "
+               "where the refinement levels are not aligned, and a run that "
+               "refluxes cannot continue from such a checkpoint. %s. With "
                "subcycling and %d levels, the levels are aligned every %d "
                "iterations",
                checkpoint_on_terminate ? "final (IO::checkpoint_on_terminate)"
