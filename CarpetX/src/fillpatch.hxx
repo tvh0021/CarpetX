@@ -63,6 +63,14 @@ inline void FillPatch_ProlongateOnly(
                        cmfab, fgeom, cgeom, mapper, bcrecs, /*do_sync=*/false);
 }
 
+// Fill a subcycling source band from the valid points of its level's `mfab`. A
+// band can reach beyond a periodic boundary. Its points there, and those on the
+// boundary plane, take the same copy as in prolongation: a point on the plane
+// takes its own side's copy if the level has one. `geom` is the geometry of the
+// level that `mfab` lives on.
+void FillPatch_CopyToBand(amrex::MultiFab &band, const amrex::MultiFab &mfab,
+                          const amrex::Geometry &geom);
+
 // Band-to-band prolongation for the subcycling RK k-stages: interpolate the
 // coarse level's source band into the fine level's consumer band, reusing the
 // same coarse-to-fine machinery as FillPatch_Prolongate. The source band must

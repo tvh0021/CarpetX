@@ -405,6 +405,14 @@ void FillPatch_RemakeLevel(
   groupdata.apply_boundary_conditions(mfab);
 }
 
+void FillPatch_CopyToBand(MultiFab &band, const MultiFab &mfab,
+                          const Geometry &geom) {
+  assert(band.ixType() == mfab.ixType());
+  assert(band.nComp() == mfab.nComp());
+  PeriodicCopy_nowait(band, mfab, IntVect{0} /* a band has no ghosts */, geom);
+  band.ParallelCopy_finish();
+}
+
 // Band-to-band prolongation for the subcycling RK k-stages. This reuses the
 // same TheFPinfo + FillPatchInterp + apply_boundary_conditions primitives as
 // FillPatch_Prolongate / FillPatch_RemakeLevel, but reads its coarse source
@@ -416,8 +424,9 @@ void FillPatch_RemakeLevel(
 // unnecessary. The time-blend (cmfab_old) path is intentionally absent.
 //
 // Preconditions (guaranteed by build_bands using the same fpc):
-//   - source_band covers fpc.ba_crse_patch (its cells are valid interior cells
-//     written by setks, so the ParallelCopy into the coarse patch is complete);
+//   - source_band covers fpc.ba_crse_patch, including its points beyond a
+//     periodic boundary (FillPatch_CopyToBand has filled them), so the
+//     ParallelCopy into the coarse patch is complete;
 //   - consumer_band is allocated over fpc.ba_fine_patch / fpc.dm_patch (==
 //     make_mf_fine_patch geometry), so FillPatchInterp stays local.
 void FillPatch_ProlongateToBand(
@@ -449,11 +458,15 @@ void FillPatch_ProlongateToBand(
     return;
 
   // Copy the coarse source band into the coarse patch buffer. ParallelCopy
-  // redistributes the source band's cells onto fpc.dm_patch.
+  // redistributes the source band's cells onto fpc.dm_patch. The source band
+  // already holds the points beyond a periodic boundary, chosen as in
+  // PeriodicCopyOrder. Do not shift here: that would offer a second source for
+  // these points and for those on the boundary plane.
   MultiFab mfab_crse_patch = make_mf_crse_patch<MultiFab>(fpc, ncomps);
   mf_set_domain_bndry(mfab_crse_patch, cgeom);
-  CopyCoarsePatch_nowait(mfab_crse_patch, source_band, cgeom);
-  mfab_crse_patch.ParallelCopy_finish();
+  mfab_crse_patch.ParallelCopy(source_band, 0, 0, ncomps, IntVect{0},
+                               mfab_crse_patch.nGrowVect(),
+                               Periodicity::NonPeriodic());
   coarsegroupdata.apply_boundary_conditions(mfab_crse_patch);
 
   // Interpolate the coarse patch directly into the caller's consumer band.
