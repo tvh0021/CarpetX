@@ -15,6 +15,7 @@
 #include <cassert>
 #include <cmath>
 #include <limits>
+#include <type_traits>
 
 namespace TestSubcyclingMC2 {
 using namespace Arith;
@@ -112,9 +113,9 @@ extern "C" void TestSubcyclingMC2_RHS(CCTK_ARGUMENTS) {
       CCTK_DELTA_SPACE(2),
   };
 
-  const array<int, dim> indextype = {0, 0, 0};
-  const array<int, dim> nghostzones = {cctk_nghostzones[0], cctk_nghostzones[1],
-                                       cctk_nghostzones[2]};
+  const std::array<int, dim> indextype = {0, 0, 0};
+  const std::array<int, dim> nghostzones = {
+      cctk_nghostzones[0], cctk_nghostzones[1], cctk_nghostzones[2]};
   vect<int, dim> imin, imax;
   GridDescBase(cctkGH).box_int<0, 0, 0>(nghostzones, imin, imax);
   // suffix 2: with ghost zones, suffix 5: without ghost zones
@@ -128,10 +129,10 @@ extern "C" void TestSubcyclingMC2_RHS(CCTK_ARGUMENTS) {
 
   const auto make_gf = [&]() { return GF3D5<CCTK_REAL>(tmps(itmp++)); };
   const auto make_vec = [&](const auto &f) {
-    return vec<result_of_t<decltype(f)()>, 3>([&](int) { return f(); });
+    return vec<std::invoke_result_t<decltype(f)>, 3>([&](int) { return f(); });
   };
   const auto make_mat = [&](const auto &f) {
-    return smat<result_of_t<decltype(f)()>, 3>([&](int, int) { return f(); });
+    return smat<std::invoke_result_t<decltype(f)>, 3>([&](int, int) { return f(); });
   };
   const auto make_vec_gf = [&]() { return make_vec(make_gf); };
   const auto make_mat_gf = [&]() { return make_mat(make_gf); };

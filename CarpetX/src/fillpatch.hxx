@@ -63,6 +63,29 @@ inline void FillPatch_ProlongateOnly(
                        cmfab, fgeom, cgeom, mapper, bcrecs, /*do_sync=*/false);
 }
 
+// Fill a subcycling source band from the valid points of its level's `mfab`. A
+// band can reach beyond a periodic boundary. Its points there, and those on the
+// boundary plane, take the same copy as in prolongation: a point on the plane
+// takes its own side's copy if the level has one. `geom` is the geometry of the
+// level that `mfab` lives on.
+void FillPatch_CopyToBand(amrex::MultiFab &band, const amrex::MultiFab &mfab,
+                          const amrex::Geometry &geom);
+
+// After restriction: a point on a periodic boundary plane has a second copy on
+// the opposite plane (more on edges and corners of the domain), and restriction
+// sets only the copies that lie under the finer level. Give each other copy the
+// restricted value of its image, so that the copies do not drift apart. A copy
+// under the finer level keeps its own value. With several images the choice is
+// that of PeriodicCopyOrder. A field that jumps across the boundary on purpose
+// loses the jump at the points copied here.
+//
+// `mfab` has been restricted at the points of `restricted`, the coarsened boxes
+// of the finer level; `geom` is the geometry of the level of `mfab`. Nothing is
+// communicated unless there is such a point.
+void CopyRestrictedAcrossPeriodicBoundary(amrex::MultiFab &mfab,
+                                          const amrex::BoxArray &restricted,
+                                          const amrex::Geometry &geom);
+
 // Band-to-band prolongation for the subcycling RK k-stages: interpolate the
 // coarse level's source band into the fine level's consumer band, reusing the
 // same coarse-to-fine machinery as FillPatch_Prolongate. The source band must

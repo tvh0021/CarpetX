@@ -15,7 +15,8 @@ USES INCLUDE HEADER: vect.hxx
 
 
 
-CCTK_REAL need_initial_guess TYPE=scalar TAGS='checkpoint="no"' "Do we need to set up an initial guess?"
+# A schedule IF clause reads its variable as a CCTK_INT
+CCTK_INT need_initial_guess TYPE=scalar TAGS='checkpoint="no"' "Do we need to set up an initial guess?"
 
 CCTK_REAL sol TYPE=gf TAGS='res="res"' "Solution"
 CCTK_REAL res TYPE=gf TAGS='checkpoint="no"' "Residual"

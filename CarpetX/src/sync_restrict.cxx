@@ -1000,6 +1000,16 @@ static void Restrict_impl(const cGH *cctkGH, int level,
             default:
               assert(0);
             }
+
+            // Shared points on a periodic boundary: also set the copies that
+            // are not under the fine level
+            const amrex::Geometry &geom = patchdata.amrcore->Geom(level);
+            if (rank < 3 && geom.isAnyPeriodic())
+              CopyRestrictedAcrossPeriodicBoundary(
+                  *groupdata.mfab.at(tl),
+                  amrex::coarsen(finegroupdata.mfab.at(tl)->boxArray(),
+                                 reffact),
+                  geom);
           }
 #endif
 

@@ -82,6 +82,43 @@ std::string get_simulation_name() {
     name = name.substr(0, last_dot);
   return name;
 }
+
+// Silo files hold only the current time level of each group
+void check_silo_no_multi_tl(const std::vector<bool> &group_mask,
+                            const char *const operation) {
+  for (int gi = 0; gi < CCTK_NumGroups(); ++gi) {
+    if (!group_mask.at(gi) || ghext->globaldata.arraygroupdata.at(gi))
+      continue;
+    const auto &groupdata =
+        *ghext->patchdata.at(0).leveldata.at(0).groupdata.at(gi);
+    if (groupdata.mfab.size() > 1)
+      CCTK_VERROR("Silo %s does not support groups with more than one time "
+                  "level (group \"%s\" has %d time levels). Use \"openpmd\" "
+                  "instead.",
+                  operation, CCTK_FullGroupName(gi),
+                  int(groupdata.mfab.size()));
+  }
+}
+
+// Silo files hold no grid scalars and no grid arrays
+void warn_silo_no_arrays(const std::vector<bool> &group_mask,
+                         const char *const operation) {
+  static bool did_warn = false;
+  if (did_warn)
+    return;
+  for (int gi = 0; gi < CCTK_NumGroups(); ++gi) {
+    if (!group_mask.at(gi) || !ghext->globaldata.arraygroupdata.at(gi))
+      continue;
+    did_warn = true;
+    CCTK_VWARN(CCTK_WARN_ALERT,
+               "Silo %s leaves out grid scalars and grid arrays (for example "
+               "group \"%s\"). After recovery they are unset, and the run "
+               "stops when a thorn reads one that it has not set again. Use "
+               "\"openpmd\" for checkpoints.",
+               operation, CCTK_FullGroupName(gi));
+    return;
+  }
+}
 } // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -194,10 +231,28 @@ void RecoverGH(const cGH *restrict cctkGH) {
     return enabled;
   }();
 
+  // Rebuild the consumer-band geometry (deterministic, not serialized) so the
+  // band read below has somewhere to land. All levels exist here, so source
+  // geometry (reads level+1) is valid; build_bands is a no-op for non-evolved
+  // groups.
+  if (ghext->use_subcycling) {
+    for (const auto &patchdata : ghext->patchdata)
+      for (const auto &leveldata : patchdata.leveldata)
+        for (int gi = 0; gi < CCTK_NumGroups(); ++gi) {
+          if (CCTK_GroupTypeI(gi) != CCTK_GF)
+            continue;
+          const auto *const gd = leveldata.groupdata.at(gi).get();
+          // An evolved group without storage has no bands
+          if (gd && !gd->mfab.empty())
+            leveldata.build_bands(*gd);
+        }
+  }
+
   if (CCTK_EQUALS(recover_method, "openpmd")) {
 
 #ifdef HAVE_CAPABILITY_openPMD_api
-    InputOpenPMD(cctkGH, group_enabled, recover_dir, recover_file);
+    InputOpenPMD(cctkGH, group_enabled, recover_dir, recover_file,
+                 TimeLevelMode::All);
 #else
     CCTK_VERROR(
         "CarpetX::recover_method is set to \"openpmd\", but openPMD_api "
@@ -207,6 +262,8 @@ void RecoverGH(const cGH *restrict cctkGH) {
   } else if (CCTK_EQUALS(recover_method, "silo")) {
 
 #ifdef HAVE_CAPABILITY_Silo
+    check_silo_no_multi_tl(group_enabled, "recovery");
+    warn_silo_no_arrays(group_enabled, "recovery");
     InputSilo(cctkGH, group_enabled, recover_dir, recover_file);
 #else
     CCTK_VERROR("CarpetX::recover_method is set to \"silo\", but Silo "
@@ -606,10 +663,46 @@ int OutputGH(const cGH *restrict cctkGH) {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+namespace {
+// Iteration of the last checkpoint written by this run, or -1
+int last_checkpoint_iteration = -1;
+
+// Iteration at which a checkpoint became due while no complete checkpoint could
+// be written, or -1. The checkpoint is written at the next iteration at which
+// it is complete.
+int postponed_checkpoint_iteration = -1;
+
+// Whether a checkpoint written now holds everything needed to continue the run.
+// With subcycling, all levels are at the same time only once every
+// 2^(levels-1) iterations. In between, the checkpoint also holds the iteration
+// number of each level and the time interpolation data. That is enough if the
+// levels are at no more than two different times (see num_level_times) and
+// the run does not reflux: the coarse fluxes that refluxing needs are not in
+// the checkpoint.
+bool CheckpointIsComplete() {
+  DECLARE_CCTK_PARAMETERS;
+  const int ntimes = num_level_times();
+  // Silo checkpoints of the time interpolation data are not tested
+  return ntimes == 1 || (ntimes == 2 && !any_group_is_refluxed() &&
+                         !CCTK_EQUALS(checkpoint_method, "silo"));
+}
+
+// Why CheckpointIsComplete is false, as the end of a sentence
+const char *WhyCheckpointIsIncomplete() {
+  DECLARE_CCTK_PARAMETERS;
+  if (CCTK_EQUALS(checkpoint_method, "silo"))
+    return "a Silo checkpoint is written only when all refinement levels are "
+           "aligned";
+  return any_group_is_refluxed()
+             ? "a run that refluxes can only continue from a checkpoint at "
+               "which all refinement levels are aligned"
+             : "a run can only continue from a checkpoint at which the "
+               "refinement levels are at no more than two different times";
+}
+} // namespace
+
 void Checkpoint(const cGH *const restrict cctkGH) {
   DECLARE_CCTK_PARAMETERS;
-
-  static int last_checkpoint_iteration = -1;
 
   if (cctkGH->cctk_iteration == recover_iteration) {
     CCTK_VINFO(
@@ -654,7 +747,8 @@ void Checkpoint(const cGH *const restrict cctkGH) {
       }
       return enabled;
     }();
-    OutputOpenPMD(cctkGH, checkpoint_group, checkpoint_dir, checkpoint_file);
+    OutputOpenPMD(cctkGH, checkpoint_group, checkpoint_dir, checkpoint_file,
+                  TimeLevelMode::All);
 #else
     // TODO: Check this at paramcheck
     CCTK_VERROR(
@@ -687,7 +781,10 @@ void Checkpoint(const cGH *const restrict cctkGH) {
       }
       return enabled;
     }();
-    OutputSilo(cctkGH, checkpoint_group, checkpoint_dir, checkpoint_file);
+    check_silo_no_multi_tl(checkpoint_group, "checkpoint");
+    warn_silo_no_arrays(checkpoint_group, "checkpoint");
+    OutputSilo(cctkGH, checkpoint_group, checkpoint_dir, checkpoint_file,
+               /*is_checkpoint=*/true);
 #else
     // TODO: Check this at paramcheck
     CCTK_VERROR("CarpetX::checkpoint_method is set to \"silo\", but Silo is "
@@ -795,14 +892,33 @@ extern "C" void CarpetX_Checkpoint(CCTK_ARGUMENTS) {
       checkpoint_every > 0 && cctk_iteration % checkpoint_every == 0;
   const bool checkpoint_by_walltime = CheckWalltimeTrigger(runtime);
 
-  if (checkpoint_by_iteration || checkpoint_by_walltime) {
+  const bool checkpoint_was_postponed = postponed_checkpoint_iteration >= 0;
+
+  if (checkpoint_by_iteration || checkpoint_by_walltime ||
+      checkpoint_was_postponed) {
+    if (!CheckpointIsComplete()) {
+      if (!checkpoint_was_postponed) {
+        CCTK_VINFO("Postponing the checkpoint due at iteration %d: %s",
+                   cctk_iteration, WhyCheckpointIsIncomplete());
+        postponed_checkpoint_iteration = cctk_iteration;
+      }
+      return;
+    }
+    std::string triggers =
+        DescribeTriggers("checkpoint_every", checkpoint_by_iteration,
+                         "checkpoint_every_walltime_hours",
+                         checkpoint_by_walltime);
+    if (checkpoint_was_postponed) {
+      if (!triggers.empty())
+        triggers += ", ";
+      triggers += "checkpoint postponed from iteration " +
+                  std::to_string(postponed_checkpoint_iteration);
+      postponed_checkpoint_iteration = -1;
+    }
     CCTK_VINFO("Checkpointing at iteration %d, time %f, run time %.2f h "
                "(triggered by %s)",
                cctk_iteration, double(cctk_time), double(runtime / 3600.0),
-               DescribeTriggers("checkpoint_every", checkpoint_by_iteration,
-                                "checkpoint_every_walltime_hours",
-                                checkpoint_by_walltime)
-                   .c_str());
+               triggers.c_str());
     Checkpoint(cctkGH);
   }
 }
@@ -810,6 +926,27 @@ extern "C" void CarpetX_Checkpoint(CCTK_ARGUMENTS) {
 extern "C" void CarpetX_CheckpointTerminate(CCTK_ARGUMENTS) {
   DECLARE_CCTK_ARGUMENTS;
   DECLARE_CCTK_PARAMETERS;
+
+  if ((checkpoint_on_terminate || postponed_checkpoint_iteration >= 0) &&
+      !CheckpointIsComplete()) {
+    // There is no later iteration to postpone to
+    const std::string last_checkpoint =
+        last_checkpoint_iteration >= 0
+            ? "The last checkpoint written by this run is at iteration " +
+                  std::to_string(last_checkpoint_iteration)
+            : std::string("This run has not written any checkpoint");
+    CCTK_VWARN(CCTK_WARN_ALERT,
+               "NOT writing the %s checkpoint: the run ends at iteration %d, "
+               "where the refinement levels are at %d different times, and %s. "
+               "%s. With subcycling and %d levels, the levels are aligned "
+               "every %d iterations",
+               checkpoint_on_terminate ? "final (IO::checkpoint_on_terminate)"
+                                       : "postponed",
+               cctk_iteration, num_level_times(), WhyCheckpointIsIncomplete(),
+               last_checkpoint.c_str(), ghext->num_levels(),
+               1 << (ghext->num_levels() - 1));
+    return;
+  }
 
   if (checkpoint_on_terminate) {
     const int runtime = CCTK_RunTime(); // seconds

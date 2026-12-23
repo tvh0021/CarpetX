@@ -2,6 +2,7 @@
 
 STORAGE: testloop_gf testloop_gf_fx testloop_gf_fy testloop_gf_fz
 STORAGE: testloop_gf_n1 testloop_gf_n2
+STORAGE: testloop_gf_px testloop_gf_py testloop_gf_pz
 
 SCHEDULE TestLoopX_Init AT initial
 {
@@ -55,3 +56,30 @@ SCHEDULE TestLoopX_OuterN_Check AT initial AFTER TestLoopX_OuterN
   READS: testloop_gf_n1(everywhere)
   READS: testloop_gf_n2(everywhere)
 } "Abort if any point of the marker functions was visited by neither or by both primitives"
+
+SCHEDULE TestLoopX_MixPN AT initial
+{
+  LANG: C
+  WRITES: testloop_gf_px(everywhere)
+  WRITES: testloop_gf_py(everywhere)
+  WRITES: testloop_gf_pz(everywhere)
+} "Zero the loop_mixpn_device markers"
+
+SCHEDULE TestLoopX_MixPN_Add AT initial AFTER TestLoopX_MixPN
+{
+  LANG: C
+  READS: testloop_gf_px(everywhere)
+  READS: testloop_gf_py(everywhere)
+  READS: testloop_gf_pz(everywhere)
+  WRITES: testloop_gf_px(everywhere)
+  WRITES: testloop_gf_py(everywhere)
+  WRITES: testloop_gf_pz(everywhere)
+} "Accumulate markers with loop_mixpn_device"
+
+SCHEDULE TestLoopX_MixPN_Check AT initial AFTER TestLoopX_MixPN_Add
+{
+  LANG: C
+  READS: testloop_gf_px(everywhere)
+  READS: testloop_gf_py(everywhere)
+  READS: testloop_gf_pz(everywhere)
+} "Abort if loop_mixpn_device missed a point or visited it more than once"

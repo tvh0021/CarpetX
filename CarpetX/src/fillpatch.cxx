@@ -1,7 +1,9 @@
 #include "fillpatch.hxx"
 #include "schedule.hxx"
 
+#include <cstddef>
 #include <utility>
+#include <vector>
 
 #include <AMReX_FillPatchUtil.H>
 #include <AMReX_MultiFabUtil.H>
@@ -28,6 +30,95 @@ using namespace amrex::detail;
 // Coroutines were popularized in the "Modula" language in the 1980s.
 // Welcome to the future, C++, you're only 40 years behind.
 
+// The two copies of a point on a periodic boundary are separate values (see
+// FillPatch_Sync). A point to be filled can lie on such a boundary plane; both
+// copies are then valid sources for it, and one copy operation with the full
+// periodicity picks either (on GPUs a different one from run to run). If it
+// picks the opposite side's copy, the two copies feed each other and their
+// difference grows from rounding. So shift only along the directions in which
+// the point lies outside the domain: copy once for every subset of the periodic
+// directions, larger subsets first, and the last copy that reaches a point is
+// the one for exactly those directions. The last entry does not shift along any
+// of them.
+//
+// `dirs` are the periodic directions with shared points. The other periodic
+// directions have no shared points and are always shifted.
+static std::vector<Periodicity>
+PeriodicCopyOrder(const Geometry &geom, const std::vector<int> &dirs) {
+  std::vector<Periodicity> order;
+  const int nsubsets = 1 << dirs.size();
+  for (int size = dirs.size(); size >= 0; --size)
+    for (int subset = 0; subset < nsubsets; ++subset) {
+      IntVect period = geom.periodicity().intVect();
+      int count = 0;
+      for (std::size_t n = 0; n < dirs.size(); ++n)
+        if (subset & (1 << n))
+          ++count;
+        else
+          period[dirs[n]] = 0;
+      if (count == size)
+        order.push_back(Periodicity(period));
+    }
+  return order;
+}
+
+// Fill the ghosts of a field with shared points on a periodic domain, see
+// PeriodicCopyOrder. A face-centred field needs two fills, an edge-centred one
+// four and a vertex-centred one eight.
+static void FillPeriodicGhosts(MultiFab &mfab, const Geometry &geom) {
+  std::vector<int> dirs;
+  for (int d = 0; d < 3; ++d)
+    if (geom.isPeriodic(d) && mfab.ixType().nodeCentered(d))
+      dirs.push_back(d);
+  for (const Periodicity &period : PeriodicCopyOrder(geom, dirs))
+    mfab.FillBoundary(0, mfab.nComp(), mfab.nGrowVect(), period);
+}
+
+// The periodic directions in which `ba`, grown by `nghosts`, reaches a boundary
+// plane with shared points. In the other directions a copy into this region has
+// only one source for each point.
+static std::vector<int> SharedPeriodicDirections(const BoxArray &ba,
+                                                 const IntVect &nghosts,
+                                                 const Geometry &geom) {
+  std::vector<int> dirs;
+  if (!geom.isAnyPeriodic() || ba.ixType().cellCentered())
+    return dirs;
+  const Box domain = convert(geom.Domain(), ba.ixType());
+  const Box region = grow(ba.minimalBox(), nghosts);
+  for (int d = 0; d < 3; ++d)
+    if (geom.isPeriodic(d) && ba.ixType().nodeCentered(d) &&
+        (region.smallEnd(d) <= domain.smallEnd(d) ||
+         region.bigEnd(d) >= domain.bigEnd(d)))
+      dirs.push_back(d);
+  return dirs;
+}
+
+// Copy the valid points of `src` into `dst` and `nghosts` of its ghosts, across
+// periodic boundaries as well. A point of `dst` on a periodic boundary plane
+// takes its own side's copy if `src` has one, and the opposite side's copy
+// otherwise, see PeriodicCopyOrder. Without shared points on a periodic
+// boundary this is a single copy with the full periodicity. The caller must
+// call ParallelCopy_finish.
+static void PeriodicCopy_nowait(MultiFab &dst, const MultiFab &src,
+                                const IntVect &nghosts, const Geometry &geom) {
+  const std::vector<Periodicity> order =
+      PeriodicCopyOrder(
+          geom, SharedPeriodicDirections(dst.boxArray(), nghosts, geom));
+  for (std::size_t n = 0; n + 1 < order.size(); ++n)
+    dst.ParallelCopy(src, 0, 0, dst.nComp(),
+                     IntVect{0} /* don't use source ghosts */, nghosts,
+                     order[n]);
+  dst.ParallelCopy_nowait(src, 0, 0, dst.nComp(),
+                          IntVect{0} /* don't use source ghosts */, nghosts,
+                          order.back());
+}
+
+// Copy the valid points of the coarse level into a buffer for prolongation
+static void CopyCoarsePatch_nowait(MultiFab &patch, const MultiFab &cmfab,
+                                   const Geometry &cgeom) {
+  PeriodicCopy_nowait(patch, cmfab, patch.nGrowVect(), cgeom);
+}
+
 void FillPatch_Sync(task_manager &tasks2,
                     const GHExt::PatchData::LevelData::GroupData &groupdata,
                     MultiFab &mfab, const Geometry &geom) {
@@ -41,25 +132,17 @@ void FillPatch_Sync(task_manager &tasks2,
   // On a periodic domain, the two copies of a point on the periodic boundary
   // are not reconciled: a field that is not periodic, such as a vector
   // potential with a linear part for a mean magnetic field, differs there on
-  // purpose, and one value would erase that jump. The ghosts are then filled
-  // across the periodic boundary, and finally again from the neighbouring
-  // boxes on the same side, so that a ghost point lying on a periodic
-  // boundary plane takes its own side's copy rather than the opposite side's
-  // image; otherwise the two copies on that plane feed each other and drift
-  // apart. That last fill uses unshifted boxes only, so ghost points that also
-  // lie outside the domain along a second periodic direction (edge and corner
-  // strips) keep the value of the periodic fill, as before this change.
+  // purpose, and one value would erase that jump. FillPeriodicGhosts then
+  // fills the ghosts so that a ghost point on a periodic boundary plane takes
+  // its own side's copy.
   const bool seam_exempt = geom.isAnyPeriodic() && !mfab.is_cell_centered();
   mfab.FillBoundaryAndSync_nowait(0, mfab.nComp(), mfab.nGrowVect(),
                                   seam_exempt ? Periodicity::NonPeriodic()
                                               : geom.periodicity());
   tasks2.submit_serially([&groupdata, &mfab, &geom, seam_exempt]() {
     mfab.FillBoundaryAndSync_finish();
-    if (seam_exempt) {
-      mfab.FillBoundary(0, mfab.nComp(), mfab.nGrowVect(), geom.periodicity());
-      mfab.FillBoundary(0, mfab.nComp(), mfab.nGrowVect(),
-                        Periodicity::NonPeriodic());
-    }
+    if (seam_exempt)
+      FillPeriodicGhosts(mfab, geom);
     groupdata.apply_boundary_conditions(mfab);
   });
 }
@@ -110,12 +193,8 @@ void FillPatch_Prolongate(
       tasks2.submit_serially([&groupdata, &mfab, &fgeom, seam_exempt]() {
         mfab.FillBoundaryAndSync_finish();
         // As in FillPatch_Sync
-        if (seam_exempt) {
-          mfab.FillBoundary(0, mfab.nComp(), mfab.nGrowVect(),
-                            fgeom.periodicity());
-          mfab.FillBoundary(0, mfab.nComp(), mfab.nGrowVect(),
-                            Periodicity::NonPeriodic());
-        }
+        if (seam_exempt)
+          FillPeriodicGhosts(mfab, fgeom);
         groupdata.apply_boundary_conditions(mfab);
       });
     }
@@ -148,9 +227,7 @@ void FillPatch_Prolongate(
     mf_set_domain_bndry(mfab_crse_patch, cgeom);
 
     // This is not local
-    mfab_crse_patch.ParallelCopy_nowait(
-        cmfab, 0, 0, ncomps, IntVect{0} /* don't use coarse ghosts */,
-        mfab_crse_patch.nGrowVect(), cgeom.periodicity());
+    CopyCoarsePatch_nowait(mfab_crse_patch, cmfab, cgeom);
 
     // Optionally copy the old coarse snapshot into a sibling buffer, to be
     // blended with the new one before interpolation. Same lifetime/delete
@@ -160,9 +237,7 @@ void FillPatch_Prolongate(
       mfab_crse_patch_old_ptr =
           new MultiFab(make_mf_crse_patch<MultiFab>(fpc, ncomps));
       mf_set_domain_bndry(*mfab_crse_patch_old_ptr, cgeom);
-      mfab_crse_patch_old_ptr->ParallelCopy_nowait(
-          *cmfab_old, 0, 0, ncomps, IntVect{0} /* don't use coarse ghosts */,
-          mfab_crse_patch_old_ptr->nGrowVect(), cgeom.periodicity());
+      CopyCoarsePatch_nowait(*mfab_crse_patch_old_ptr, *cmfab_old, cgeom);
     }
 
     tasks3.submit_serially([&tasks4, &groupdata, &coarsegroupdata, &mfab,
@@ -223,16 +298,10 @@ void FillPatch_Prolongate(
         // values and the fluxes stop telescoping across it. This only
         // rewrites ghosts: the valid points were reconciled in tasks2, and
         // finer levels have already copied them, so they must not change
-        // here.
+        // here. A ghost point on a periodic boundary plane takes its own
+        // side's copy, as in FillPatch_Sync.
         if (fgeom.isAnyPeriodic())
-          mfab.FillBoundary(0, mfab.nComp(), mfab.nGrowVect(),
-                            fgeom.periodicity());
-        // Then refill from the same-side neighbours, as in FillPatch_Sync, so
-        // that a ghost point on a periodic boundary plane takes its own side's
-        // copy (edge and corner strips excepted, see FillPatch_Sync).
-        if (fgeom.isAnyPeriodic() && !mfab.is_cell_centered())
-          mfab.FillBoundary(0, mfab.nComp(), mfab.nGrowVect(),
-                            Periodicity::NonPeriodic());
+          FillPeriodicGhosts(mfab, fgeom);
 
         // Apply symmetry and boundary conditions
         groupdata.apply_boundary_conditions(mfab);
@@ -280,7 +349,8 @@ void FillPatch_NewLevel(
   MultiFab cmfab_g(cba_g, dm, ncomps, 0);
   mf_set_domain_bndry(cmfab_g, cgeom);
 
-  cmfab_g.ParallelCopy(cmfab, 0, 0, ncomps, cgeom.periodicity());
+  CopyCoarsePatch_nowait(cmfab_g, cmfab, cgeom);
+  cmfab_g.ParallelCopy_finish();
 
   coarsegroupdata.apply_boundary_conditions(cmfab_g);
 
@@ -312,9 +382,8 @@ void FillPatch_RemakeLevel(
     MultiFab mfab_crse_patch = make_mf_crse_patch<MultiFab>(fpc, ncomps);
     mf_set_domain_bndry(mfab_crse_patch, cgeom);
 
-    mfab_crse_patch.ParallelCopy(
-        cmfab, 0, 0, ncomps, IntVect{0} /* don't use coarse ghosts */,
-        mfab_crse_patch.nGrowVect(), cgeom.periodicity());
+    CopyCoarsePatch_nowait(mfab_crse_patch, cmfab, cgeom);
+    mfab_crse_patch.ParallelCopy_finish();
     coarsegroupdata.apply_boundary_conditions(mfab_crse_patch);
 
     MultiFab mfab_fine_patch = make_mf_fine_patch<MultiFab>(fpc, ncomps);
@@ -331,9 +400,77 @@ void FillPatch_RemakeLevel(
     mfab.ParallelCopy_finish();
   }
 
-  mfab.ParallelCopy(fmfab, 0, 0, ncomps, IntVect{0} /* don't use old ghosts */,
-                    nghosts, fgeom.periodicity());
+  // Copy the old level's data, also into the ghosts (don't use old ghosts)
+  PeriodicCopy_nowait(mfab, fmfab, nghosts, fgeom);
+  mfab.ParallelCopy_finish();
   groupdata.apply_boundary_conditions(mfab);
+}
+
+void FillPatch_CopyToBand(MultiFab &band, const MultiFab &mfab,
+                          const Geometry &geom) {
+  assert(band.ixType() == mfab.ixType());
+  assert(band.nComp() == mfab.nComp());
+  PeriodicCopy_nowait(band, mfab, IntVect{0} /* a band has no ghosts */, geom);
+  band.ParallelCopy_finish();
+}
+
+void CopyRestrictedAcrossPeriodicBoundary(MultiFab &mfab,
+                                          const BoxArray &restricted,
+                                          const Geometry &geom) {
+  assert(restricted.ixType() == mfab.ixType());
+  const std::vector<int> dirs =
+      SharedPeriodicDirections(restricted, IntVect{0}, geom);
+  if (dirs.empty())
+    return;
+  const Box domain = convert(geom.Domain(), mfab.ixType());
+
+  // The points that already have their value. These are never overwritten.
+  BoxArray done = restricted;
+
+  // In PeriodicCopyOrder the last copy that reaches a point wins. Go backwards
+  // instead and let the first one win. The last entry does not shift.
+  const std::vector<Periodicity> order = PeriodicCopyOrder(geom, dirs);
+  for (std::size_t n = order.size() - 1; n-- > 0;) {
+    // The shifts by exactly these directions, up or down in each of them
+    std::vector<int> shift_dirs;
+    for (const int d : dirs)
+      if (order[n].intVect()[d] != 0)
+        shift_dirs.push_back(d);
+
+    BoxList filled(mfab.ixType());
+    for (int signs = 0; signs < (1 << shift_dirs.size()); ++signs) {
+      IntVect shift{0};
+      for (std::size_t i = 0; i < shift_dirs.size(); ++i) {
+        const int d = shift_dirs[i];
+        shift[d] = (signs & (1 << i) ? -1 : +1) * geom.Domain().length(d);
+      }
+
+      // The points on the boundary planes that lack a value and whose image
+      // has one
+      BoxList targets(mfab.ixType());
+      for (int b = 0; b < int(restricted.size()); ++b) {
+        const Box box = amrex::shift(restricted[b], shift) & domain;
+        if (box.ok())
+          targets.join(done.complementIn(box));
+      }
+      if (targets.isEmpty())
+        continue;
+      filled.join(targets);
+
+      // Fetch the values at the images, then move them to the targets
+      BoxArray images(targets);
+      images.shift(-shift);
+      MultiFab values(images, DistributionMapping(images), mfab.nComp(), 0);
+      values.ParallelCopy(mfab, 0, 0, mfab.nComp());
+      values.shift(shift);
+      mfab.ParallelCopy(values, 0, 0, mfab.nComp());
+    }
+
+    if (filled.isNotEmpty()) {
+      filled.join(done.boxList());
+      done = BoxArray(std::move(filled));
+    }
+  }
 }
 
 // Band-to-band prolongation for the subcycling RK k-stages. This reuses the
@@ -347,8 +484,9 @@ void FillPatch_RemakeLevel(
 // unnecessary. The time-blend (cmfab_old) path is intentionally absent.
 //
 // Preconditions (guaranteed by build_bands using the same fpc):
-//   - source_band covers fpc.ba_crse_patch (its cells are valid interior cells
-//     written by setks, so the ParallelCopy into the coarse patch is complete);
+//   - source_band covers fpc.ba_crse_patch, including its points beyond a
+//     periodic boundary (FillPatch_CopyToBand has filled them), so the
+//     ParallelCopy into the coarse patch is complete;
 //   - consumer_band is allocated over fpc.ba_fine_patch / fpc.dm_patch (==
 //     make_mf_fine_patch geometry), so FillPatchInterp stays local.
 void FillPatch_ProlongateToBand(
@@ -380,12 +518,15 @@ void FillPatch_ProlongateToBand(
     return;
 
   // Copy the coarse source band into the coarse patch buffer. ParallelCopy
-  // redistributes the source band's cells onto fpc.dm_patch.
+  // redistributes the source band's cells onto fpc.dm_patch. The source band
+  // already holds the points beyond a periodic boundary, chosen as in
+  // PeriodicCopyOrder. Do not shift here: that would offer a second source for
+  // these points and for those on the boundary plane.
   MultiFab mfab_crse_patch = make_mf_crse_patch<MultiFab>(fpc, ncomps);
   mf_set_domain_bndry(mfab_crse_patch, cgeom);
-  mfab_crse_patch.ParallelCopy(
-      source_band, 0, 0, ncomps, IntVect{0} /* don't use source-band ghosts */,
-      mfab_crse_patch.nGrowVect(), cgeom.periodicity());
+  mfab_crse_patch.ParallelCopy(source_band, 0, 0, ncomps, IntVect{0},
+                               mfab_crse_patch.nGrowVect(),
+                               Periodicity::NonPeriodic());
   coarsegroupdata.apply_boundary_conditions(mfab_crse_patch);
 
   // Interpolate the coarse patch directly into the caller's consumer band.

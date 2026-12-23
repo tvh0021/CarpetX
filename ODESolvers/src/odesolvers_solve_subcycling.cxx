@@ -282,6 +282,8 @@ extern "C" void ODESolvers_Solve_Subcycling(CCTK_ARGUMENTS) {
           stage, double(cctkGH->cctk_time));
     const int s = stage - 1;
     active_levels->loop_coarse_to_fine([&](const auto &restrict leveldata) {
+      const auto &geom =
+          ghext->patchdata.at(leveldata.patch).amrcore->Geom(leveldata.level);
       // The evolved and RHS lists are independently sorted for deterministic
       // scheduling and invalidation; resolve their semantic pairing by the
       // evolved group's declared rhs tag.
@@ -298,21 +300,22 @@ extern "C" void ODESolvers_Solve_Subcycling(CCTK_ARGUMENTS) {
         auto &src_band = *groupdata.ks_source_band[s];
         assert(src_band.ixType() == rhs_mf.ixType());
         assert(src_band.nComp() == rhs_mf.nComp());
-        // Fill the source band's interior from the RHS interior. The band is
-        // zero-ghost and feeds band->band prolongation, which pulls from valid
-        // interior cells, so the old same-level FillBoundary is unnecessary.
-        src_band.ParallelCopy(rhs_mf, 0, 0, src_band.nComp(), amrex::IntVect{0},
-                              amrex::IntVect{0},
-                              amrex::Periodicity::NonPeriodic());
+        // Fill the source band from the RHS interior, across periodic
+        // boundaries as well. The band is zero-ghost and feeds band->band
+        // prolongation, which reads nothing but the band.
+        CarpetX::FillPatch_CopyToBand(src_band, rhs_mf, geom);
       }
     });
     synchronize();
   };
-  // Capture u(t_n) = var(tl=0) into each level's old_source_band (interior
-  // only), for prolongation into the children's old_consumer_band. Like setks
-  // but from var(tl=0) once per step. The finest level has no source band.
+  // Capture u(t_n) = var(tl=0) into each level's old_source_band (from the
+  // interior only), for prolongation into the children's old_consumer_band.
+  // Like setks but from var(tl=0) once per step. The finest level has no source
+  // band.
   const auto fill_old_source_band = [&]() {
     active_levels->loop_coarse_to_fine([&](const auto &restrict leveldata) {
+      const auto &geom =
+          ghext->patchdata.at(leveldata.patch).amrcore->Geom(leveldata.level);
       for (const int gi : var_groups) {
         const auto &groupdata = *leveldata.groupdata.at(gi);
         if (!groupdata.old_source_band)
@@ -321,9 +324,7 @@ extern "C" void ODESolvers_Solve_Subcycling(CCTK_ARGUMENTS) {
         auto &src_band = *groupdata.old_source_band;
         assert(src_band.ixType() == var_mf.ixType());
         assert(src_band.nComp() == var_mf.nComp());
-        src_band.ParallelCopy(var_mf, 0, 0, src_band.nComp(), amrex::IntVect{0},
-                              amrex::IntVect{0},
-                              amrex::Periodicity::NonPeriodic());
+        CarpetX::FillPatch_CopyToBand(src_band, var_mf, geom);
       }
     });
     synchronize();

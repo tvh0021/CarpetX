@@ -5,6 +5,8 @@
 #include <loop_device.hxx>
 #include <driver.hxx>
 
+#include <algorithm>
+
 namespace TestLoopX {
 using namespace Loop;
 
@@ -189,6 +191,87 @@ extern "C" void TestLoopX_OuterN_Check(CCTK_ARGUMENTS) {
                 grid.lsh[2], nbad_n1, first_n1[0], first_n1[1], first_n1[2],
                 double(first_val_n1), nbad_n2, first_n2[0], first_n2[1],
                 first_n2[2], double(first_val_n2));
+  }
+}
+
+// Visit test for loop_mixpn_device(ord) on a box that is tiled in all three
+// directions. ord = 1 adds 1 and ord = 2 adds 10, so with every point visited
+// at most once the marker is 11 up to one point beyond the interior in the
+// vertex-centred directions, 10 on the second point beyond it, and 0 further
+// out. In the cell-centred directions the loop covers all points. Any other
+// value means that a point was missed or that two tiles visited it.
+extern "C" void TestLoopX_MixPN(CCTK_ARGUMENTS) {
+  DECLARE_CCTK_ARGUMENTSX_TestLoopX_MixPN;
+  DECLARE_CCTK_PARAMETERS;
+
+  grid.loop_all_device<0, 1, 1>(
+      grid.nghostzones,
+      [=] CCTK_DEVICE CCTK_HOST(const PointDesc &p)
+          CCTK_ATTRIBUTE_ALWAYS_INLINE { testloop_gf_px(p.I) = 0.0; });
+  grid.loop_all_device<1, 0, 1>(
+      grid.nghostzones,
+      [=] CCTK_DEVICE CCTK_HOST(const PointDesc &p)
+          CCTK_ATTRIBUTE_ALWAYS_INLINE { testloop_gf_py(p.I) = 0.0; });
+  grid.loop_all_device<1, 1, 0>(
+      grid.nghostzones,
+      [=] CCTK_DEVICE CCTK_HOST(const PointDesc &p)
+          CCTK_ATTRIBUTE_ALWAYS_INLINE { testloop_gf_pz(p.I) = 0.0; });
+}
+
+extern "C" void TestLoopX_MixPN_Add(CCTK_ARGUMENTS) {
+  DECLARE_CCTK_ARGUMENTSX_TestLoopX_MixPN_Add;
+  DECLARE_CCTK_PARAMETERS;
+
+  for (int ord = 1; ord <= 2; ++ord) {
+    const CCTK_REAL marker = ord == 1 ? 1.0 : 10.0;
+    grid.loop_mixpn_device<0, 1, 1>(
+        grid.nghostzones, ord,
+        [=] CCTK_DEVICE CCTK_HOST(const PointDesc &p)
+            CCTK_ATTRIBUTE_ALWAYS_INLINE { testloop_gf_px(p.I) += marker; });
+    grid.loop_mixpn_device<1, 0, 1>(
+        grid.nghostzones, ord,
+        [=] CCTK_DEVICE CCTK_HOST(const PointDesc &p)
+            CCTK_ATTRIBUTE_ALWAYS_INLINE { testloop_gf_py(p.I) += marker; });
+    grid.loop_mixpn_device<1, 1, 0>(
+        grid.nghostzones, ord,
+        [=] CCTK_DEVICE CCTK_HOST(const PointDesc &p)
+            CCTK_ATTRIBUTE_ALWAYS_INLINE { testloop_gf_pz(p.I) += marker; });
+  }
+}
+
+extern "C" void TestLoopX_MixPN_Check(CCTK_ARGUMENTS) {
+  DECLARE_CCTK_ARGUMENTSX_TestLoopX_MixPN_Check;
+  DECLARE_CCTK_PARAMETERS;
+
+  int nbad = 0;
+  // dir is the vertex-centred direction
+  const auto check = [&](const PointDesc &p, const int dir,
+                         const CCTK_REAL v) {
+    const int beyond =
+        std::max(grid.nghostzones[dir] - p.I[dir],
+                 p.I[dir] - (grid.lsh[dir] - grid.nghostzones[dir] - 1));
+    const CCTK_REAL expected = beyond <= 1 ? 11.0 : beyond == 2 ? 10.0 : 0.0;
+    if (v != expected)
+      ++nbad;
+  };
+  grid.loop_all<0, 1, 1>(grid.nghostzones, [&](const PointDesc &p) {
+    check(p, 0, testloop_gf_px(p.I));
+  });
+  grid.loop_all<1, 0, 1>(grid.nghostzones, [&](const PointDesc &p) {
+    check(p, 1, testloop_gf_py(p.I));
+  });
+  grid.loop_all<1, 1, 0>(grid.nghostzones, [&](const PointDesc &p) {
+    check(p, 2, testloop_gf_pz(p.I));
+  });
+
+  if (nbad != 0) {
+#pragma omp critical(TestLoopX_MixPN_Check)
+    CCTK_VERROR("loop_mixpn_device missed points or visited them more than "
+                "once: %d bad points on tile [%d,%d,%d]-[%d,%d,%d) of lsh "
+                "[%d,%d,%d]",
+                nbad, grid.tmin[0], grid.tmin[1], grid.tmin[2], grid.tmax[0],
+                grid.tmax[1], grid.tmax[2], grid.lsh[0], grid.lsh[1],
+                grid.lsh[2]);
   }
 }
 

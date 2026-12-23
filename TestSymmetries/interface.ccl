@@ -2,6 +2,8 @@
 
 IMPLEMENTS: TestSymmetries
 
+INHERITS: CarpetXRegrid
+
 USES INCLUDE HEADER: loop_device.hxx
 USES INCLUDE HEADER: vect.hxx
 

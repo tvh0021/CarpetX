@@ -1,0 +1,92 @@
+# Prolongation next to a periodic boundary, fifth-order, from a level that does
+# not cover the domain.
+#
+# The copies of the boundary points on the lower side of every periodic
+# boundary are marked with a nonzero value. The first refined level surrounds
+# the corner of the domain on both sides of all three boundaries, so it holds
+# both copies of the boundary points there. The second refined level touches
+# the upper x, y and z boundaries only.
+#
+# TestSymmetries_MarkerCheck aborts if a point of the second refined level,
+# ghosts included, is not zero: it was then interpolated from the opposite
+# side's copy of a boundary point. It checks the level when it is created and
+# after its ghosts are synchronized.
+ActiveThorns = "
+    CarpetX
+    IOUtil
+    TestSymmetries
+"
+
+Cactus::cctk_show_schedule = "no"
+Cactus::presync_mode = "mixed-error"
+
+Cactus::cctk_itlast = 0
+
+TestSymmetries::test_periodic_marker = -1
+
+CarpetX::verbose = "no"
+CarpetX::poison_undefined_values = "yes"
+
+CarpetX::xmin = -1
+CarpetX::ymin = -1
+CarpetX::zmin = -1
+CarpetX::xmax = +1
+CarpetX::ymax = +1
+CarpetX::zmax = +1
+
+CarpetX::periodic = "yes"
+CarpetX::periodic_x = "yes"
+CarpetX::periodic_y = "yes"
+CarpetX::periodic_z = "yes"
+
+CarpetX::ncells_x = 16
+CarpetX::ncells_y = 16
+CarpetX::ncells_z = 16
+CarpetX::max_grid_size_x = 8
+CarpetX::max_grid_size_y = 8
+CarpetX::max_grid_size_z = 8
+
+CarpetX::max_num_levels = 3
+CarpetX::regrid_error_threshold = 0.9
+CarpetX::prolongation_type = "ddf"
+CarpetX::prolongation_order = 5
+
+# Level 1: within 0.75 of the corner in every direction, on both sides.
+# Level 2: [0.625,1] in every direction. The driver adds one cell around the
+# chosen cells and rounds outwards to the blocking factor.
+TestSymmetries::marker_refine_centre[0] = 1.0
+TestSymmetries::marker_refine_centre[1] = 1.0
+TestSymmetries::marker_refine_centre[2] = 1.0
+TestSymmetries::marker_refine_radius[0] = 0.45
+TestSymmetries::marker_refine_radius[1] = 0.45
+TestSymmetries::marker_refine_radius[2] = 0.45
+TestSymmetries::marker_refine_centre[3] = 0.8125
+TestSymmetries::marker_refine_centre[4] = 0.8125
+TestSymmetries::marker_refine_centre[5] = 0.8125
+TestSymmetries::marker_refine_radius[3] = 0.1
+TestSymmetries::marker_refine_radius[4] = 0.1
+TestSymmetries::marker_refine_radius[5] = 0.1
+TestSymmetries::marker_check_min_level = 2
+
+CarpetX::blocking_factor_x = 4
+CarpetX::blocking_factor_y = 4
+CarpetX::blocking_factor_z = 4
+
+CarpetX::ghost_size = 3
+
+CarpetX::dtfac = 0.5
+
+IO::out_dir = $parfile
+IO::out_every = 1
+IO::out_fileinfo = "axis labels"
+IO::parfile_write = no
+
+CarpetX::out_metadata = no
+CarpetX::out_tsv = no
+CarpetX::out_norm_vars = "
+  TestSymmetries::var_vvv_ppp
+  TestSymmetries::var_cvv_ppp
+  TestSymmetries::var_vcc_ppp
+"
+CarpetX::out_norm_omit_unstable = yes
+CarpetX::out_norm_omit_sumloc_for_backward_compatibility = yes
