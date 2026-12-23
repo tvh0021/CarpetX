@@ -1,0 +1,72 @@
+# Prolongation next to a periodic boundary: a refined level that touches the
+# lower x boundary only, while the copies of the boundary points on the upper
+# side of every periodic boundary are marked.
+#
+# TestSymmetries_MarkerCheck aborts if a point of the refined level, ghosts
+# included, is not zero: it was then interpolated from the opposite side's copy
+# of a boundary point.
+ActiveThorns = "
+    BoxInBox
+    CarpetX
+    IOUtil
+    TestSymmetries
+"
+
+Cactus::cctk_show_schedule = "no"
+Cactus::presync_mode = "mixed-error"
+
+Cactus::cctk_itlast = 0
+
+TestSymmetries::test_periodic_marker = 1
+
+CarpetX::verbose = "no"
+CarpetX::poison_undefined_values = "yes"
+
+CarpetX::xmin = -1
+CarpetX::ymin = -1
+CarpetX::zmin = -1
+CarpetX::xmax = +1
+CarpetX::ymax = +1
+CarpetX::zmax = +1
+
+CarpetX::periodic = "yes"
+CarpetX::periodic_x = "yes"
+CarpetX::periodic_y = "yes"
+CarpetX::periodic_z = "yes"
+
+CarpetX::ncells_x = 16
+CarpetX::ncells_y = 16
+CarpetX::ncells_z = 16
+CarpetX::max_grid_size_x = 8
+CarpetX::max_grid_size_y = 8
+CarpetX::max_grid_size_z = 8
+
+CarpetX::max_num_levels = 2
+CarpetX::regrid_error_threshold = 0.9
+
+BoxInBox::num_regions = 1
+BoxInBox::num_levels_1 = 2
+BoxInBox::position_x_1 = -1.0
+BoxInBox::position_y_1 = 0.0
+BoxInBox::position_z_1 = 0.0
+BoxInBox::shape_1 = "cube"
+BoxInBox::radius_1 = [ -1.0, 0.5 ]
+
+CarpetX::ghost_size = 3
+
+CarpetX::dtfac = 0.5
+
+IO::out_dir = $parfile
+IO::out_every = 1
+IO::out_fileinfo = "axis labels"
+IO::parfile_write = no
+
+CarpetX::out_metadata = no
+CarpetX::out_tsv = no
+CarpetX::out_norm_vars = "
+  TestSymmetries::var_vvv_ppp
+  TestSymmetries::var_cvv_ppp
+  TestSymmetries::var_vcc_ppp
+"
+CarpetX::out_norm_omit_unstable = yes
+CarpetX::out_norm_omit_sumloc_for_backward_compatibility = yes

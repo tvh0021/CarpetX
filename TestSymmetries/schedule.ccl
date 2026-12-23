@@ -172,3 +172,70 @@ if (test_periodic_jump)
     READS: var_ccc_mmm(everywhere)
   } "Abort if a ghost point took the opposite side's copy of a boundary point"
 }
+
+if (test_periodic_marker != 0)
+{
+  SCHEDULE TestSymmetries_MarkerInit AT initial AFTER (TestSymmetries_CheckFinalize, TestSymmetries_JumpCheck)
+  {
+    LANG: C
+    WRITES: var_vvv_ppp(interior)
+    WRITES: var_vvc_ppp(interior)
+    WRITES: var_vcv_ppp(interior)
+    WRITES: var_vcc_ppp(interior)
+    WRITES: var_cvv_ppp(interior)
+    WRITES: var_cvc_ppp(interior)
+    WRITES: var_ccv_ppp(interior)
+    WRITES: var_ccc_ppp(interior)
+    WRITES: var_vvv_mmm(interior)
+    WRITES: var_vvc_mmm(interior)
+    WRITES: var_vcv_mmm(interior)
+    WRITES: var_vcc_mmm(interior)
+    WRITES: var_cvv_mmm(interior)
+    WRITES: var_cvc_mmm(interior)
+    WRITES: var_ccv_mmm(interior)
+    WRITES: var_ccc_mmm(interior)
+  } "Mark the copies of the boundary points on one side of every periodic boundary"
+
+  SCHEDULE TestSymmetries_MarkerSync AT initial AFTER TestSymmetries_MarkerInit
+  {
+    LANG: C
+    OPTIONS: global
+    SYNC: var_vvv_ppp
+    SYNC: var_vvc_ppp
+    SYNC: var_vcv_ppp
+    SYNC: var_vcc_ppp
+    SYNC: var_cvv_ppp
+    SYNC: var_cvc_ppp
+    SYNC: var_ccv_ppp
+    SYNC: var_ccc_ppp
+    SYNC: var_vvv_mmm
+    SYNC: var_vvc_mmm
+    SYNC: var_vcv_mmm
+    SYNC: var_vcc_mmm
+    SYNC: var_cvv_mmm
+    SYNC: var_cvc_mmm
+    SYNC: var_ccv_mmm
+    SYNC: var_ccc_mmm
+  } "Synchronize and prolongate"
+
+  SCHEDULE TestSymmetries_MarkerCheck AT initial AFTER TestSymmetries_MarkerSync
+  {
+    LANG: C
+    READS: var_vvv_ppp(everywhere)
+    READS: var_vvc_ppp(everywhere)
+    READS: var_vcv_ppp(everywhere)
+    READS: var_vcc_ppp(everywhere)
+    READS: var_cvv_ppp(everywhere)
+    READS: var_cvc_ppp(everywhere)
+    READS: var_ccv_ppp(everywhere)
+    READS: var_ccc_ppp(everywhere)
+    READS: var_vvv_mmm(everywhere)
+    READS: var_vvc_mmm(everywhere)
+    READS: var_vcv_mmm(everywhere)
+    READS: var_vcc_mmm(everywhere)
+    READS: var_cvv_mmm(everywhere)
+    READS: var_cvc_mmm(everywhere)
+    READS: var_ccv_mmm(everywhere)
+    READS: var_ccc_mmm(everywhere)
+  } "Abort if a point took the opposite side's copy of a periodic boundary point"
+}

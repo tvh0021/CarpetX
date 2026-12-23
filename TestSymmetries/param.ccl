@@ -3,3 +3,8 @@
 BOOLEAN test_periodic_jump "Test the ghost points of a field that jumps across the periodic boundary; all directions must be periodic"
 {
 } "no"
+
+CCTK_INT test_periodic_marker "Test that prolongation next to a periodic boundary uses the boundary points' copy of its own side: mark the copies on this side (-1 lower, +1 upper) of every periodic boundary and expect zero elsewhere, also on a refined level that touches only the other side; all directions must be periodic (0: no test)"
+{
+  -1:+1 :: ""
+} 0
