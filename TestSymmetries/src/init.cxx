@@ -423,6 +423,33 @@ extern "C" void TestSymmetries_MarkerInit(CCTK_ARGUMENTS) {
           CCTK_ATTRIBUTE_ALWAYS_INLINE { var = marker_value(p.X, side); });
 }
 
+extern "C" void TestSymmetries_MarkerRefine(CCTK_ARGUMENTS) {
+  DECLARE_CCTK_ARGUMENTSX_TestSymmetries_MarkerRefine;
+  DECLARE_CCTK_PARAMETERS;
+
+  const int level = ilogb(CCTK_REAL(cctk_levfac[0]));
+  vect<CCTK_REAL, Loop::dim> centre, radius;
+  for (int d = 0; d < Loop::dim; ++d) {
+    centre[d] = level < 2 ? marker_refine_centre[Loop::dim * level + d] : 0;
+    radius[d] = level < 2 ? marker_refine_radius[Loop::dim * level + d] : -1;
+    if (level == 0 && cctk_iteration > 0)
+      centre[d] += marker_refine_shift[d];
+  }
+
+  grid.loop_int_device<1, 1, 1>(
+      grid.nghostzones,
+      [=] CCTK_DEVICE(const Loop::PointDesc &p) CCTK_ATTRIBUTE_ALWAYS_INLINE {
+        using std::abs, std::fmin, std::fmod;
+        bool refine = true;
+        for (int d = 0; d < Loop::dim; ++d) {
+          // Distance across the periodic boundaries of the domain [-1,+1]
+          const CCTK_REAL dist = fmod(abs(p.X[d] - centre[d]), CCTK_REAL(2));
+          refine &= fmin(dist, 2 - dist) <= radius[d];
+        }
+        regrid_error(p.I) = refine ? 1 : 0;
+      });
+}
+
 extern "C" void TestSymmetries_MarkerSync(CCTK_ARGUMENTS) {
   DECLARE_CCTK_ARGUMENTSX_TestSymmetries_MarkerSync;
   DECLARE_CCTK_PARAMETERS;
@@ -436,6 +463,8 @@ extern "C" void TestSymmetries_MarkerCheck(CCTK_ARGUMENTS) {
 
   const int side = test_periodic_marker;
   const int level = ilogb(CCTK_REAL(cctk_levfac[0]));
+  if (level < marker_check_min_level)
+    return;
   int local_check = 0;
   map_all_centerings_all_parities<Loop::where_t::everywhere>(
       cctkGH, [=, local_check_ptr = &local_check] CCTK_DEVICE(

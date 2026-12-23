@@ -1,14 +1,17 @@
-# Prolongation next to a periodic boundary: two refined levels in the upper
-# corner of the domain, which touch the upper x, y and z boundaries, while the
-# copies of the boundary points on the lower side of every periodic boundary are
-# marked. The second refined level is interpolated from a level that does not
-# cover the domain. Fifth-order prolongation.
+# Prolongation next to a periodic boundary, fifth-order, from a level that does
+# not cover the domain.
 #
-# TestSymmetries_MarkerCheck aborts if a point of the refined levels, ghosts
-# included, is not zero: it was then interpolated from the opposite side's copy
-# of a boundary point.
+# The copies of the boundary points on the lower side of every periodic
+# boundary are marked with a nonzero value. The first refined level surrounds
+# the corner of the domain on both sides of all three boundaries, so it holds
+# both copies of the boundary points there. The second refined level touches
+# the upper x, y and z boundaries only.
+#
+# TestSymmetries_MarkerCheck aborts if a point of the second refined level,
+# ghosts included, is not zero: it was then interpolated from the opposite
+# side's copy of a boundary point. It checks the level when it is created and
+# after its ghosts are synchronized.
 ActiveThorns = "
-    BoxInBox
     CarpetX
     IOUtil
     TestSymmetries
@@ -48,13 +51,26 @@ CarpetX::regrid_error_threshold = 0.9
 CarpetX::prolongation_type = "ddf"
 CarpetX::prolongation_order = 5
 
-BoxInBox::num_regions = 1
-BoxInBox::num_levels_1 = 3
-BoxInBox::position_x_1 = 1.0
-BoxInBox::position_y_1 = 1.0
-BoxInBox::position_z_1 = 1.0
-BoxInBox::shape_1 = "cube"
-BoxInBox::radius_1 = [ -1.0, 0.5, 0.25 ]
+# Level 1: within 0.75 of the corner in every direction, on both sides.
+# Level 2: [0.625,1] in every direction. The driver adds one cell around the
+# chosen cells and rounds outwards to the blocking factor.
+TestSymmetries::marker_refine_centre[0] = 1.0
+TestSymmetries::marker_refine_centre[1] = 1.0
+TestSymmetries::marker_refine_centre[2] = 1.0
+TestSymmetries::marker_refine_radius[0] = 0.45
+TestSymmetries::marker_refine_radius[1] = 0.45
+TestSymmetries::marker_refine_radius[2] = 0.45
+TestSymmetries::marker_refine_centre[3] = 0.8125
+TestSymmetries::marker_refine_centre[4] = 0.8125
+TestSymmetries::marker_refine_centre[5] = 0.8125
+TestSymmetries::marker_refine_radius[3] = 0.1
+TestSymmetries::marker_refine_radius[4] = 0.1
+TestSymmetries::marker_refine_radius[5] = 0.1
+TestSymmetries::marker_check_min_level = 2
+
+CarpetX::blocking_factor_x = 4
+CarpetX::blocking_factor_y = 4
+CarpetX::blocking_factor_z = 4
 
 CarpetX::ghost_size = 3
 

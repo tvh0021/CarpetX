@@ -175,6 +175,18 @@ if (test_periodic_jump)
 
 if (test_periodic_marker != 0)
 {
+  SCHEDULE TestSymmetries_MarkerRefine AS EstimateError AT postinitial
+  {
+    LANG: C
+    WRITES: CarpetXRegrid::regrid_error(interior)
+  } "Choose the cells to refine"
+
+  SCHEDULE TestSymmetries_MarkerRefine AS EstimateError AT poststep
+  {
+    LANG: C
+    WRITES: CarpetXRegrid::regrid_error(interior)
+  } "Choose the cells to refine"
+
   SCHEDULE TestSymmetries_MarkerInit AT initial AFTER (TestSymmetries_CheckFinalize, TestSymmetries_JumpCheck)
   {
     LANG: C
@@ -238,4 +250,25 @@ if (test_periodic_marker != 0)
     READS: var_ccv_mmm(everywhere)
     READS: var_ccc_mmm(everywhere)
   } "Abort if a point took the opposite side's copy of a periodic boundary point"
+
+  SCHEDULE TestSymmetries_MarkerCheck AS TestSymmetries_MarkerCheckRegrid AT postregrid
+  {
+    LANG: C
+    READS: var_vvv_ppp(everywhere)
+    READS: var_vvc_ppp(everywhere)
+    READS: var_vcv_ppp(everywhere)
+    READS: var_vcc_ppp(everywhere)
+    READS: var_cvv_ppp(everywhere)
+    READS: var_cvc_ppp(everywhere)
+    READS: var_ccv_ppp(everywhere)
+    READS: var_ccc_ppp(everywhere)
+    READS: var_vvv_mmm(everywhere)
+    READS: var_vvc_mmm(everywhere)
+    READS: var_vcv_mmm(everywhere)
+    READS: var_vcc_mmm(everywhere)
+    READS: var_cvv_mmm(everywhere)
+    READS: var_cvc_mmm(everywhere)
+    READS: var_ccv_mmm(everywhere)
+    READS: var_ccc_mmm(everywhere)
+  } "Abort if regridding gave a point the opposite side's copy of a periodic boundary point"
 }

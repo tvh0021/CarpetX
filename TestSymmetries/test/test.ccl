@@ -1,0 +1,6 @@
+# With the old prolongation, periodic_prolong_face took the wrong copy of a
+# boundary point only when the refined level was split between processes
+TEST periodic_prolong_face
+{
+  NPROCS 2
+}

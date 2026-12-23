@@ -4,7 +4,27 @@ BOOLEAN test_periodic_jump "Test the ghost points of a field that jumps across t
 {
 } "no"
 
-CCTK_INT test_periodic_marker "Test that prolongation next to a periodic boundary uses the boundary points' copy of its own side: mark the copies on this side (-1 lower, +1 upper) of every periodic boundary and expect zero elsewhere, also on a refined level that touches only the other side; all directions must be periodic (0: no test)"
+CCTK_INT test_periodic_marker "Test that prolongation next to a periodic boundary uses the boundary points' copy of its own side: mark the copies on this side (-1 lower, +1 upper) of every periodic boundary and expect zero elsewhere, also on a refined level that touches only the other side; the domain must be [-1,+1] and periodic in all directions (0: no test)"
 {
   -1:+1 :: ""
 } 0
+
+CCTK_INT marker_check_min_level "Marker test: check the refinement levels from this one on"
+{
+  0:* :: ""
+} 0
+
+CCTK_REAL marker_refine_centre[6] "Marker test: refine the cells whose centres lie within marker_refine_radius of this point in every direction, measured across the periodic boundaries (elements 0 to 2: cells of level 0; 3 to 5: cells of level 1)"
+{
+  *:* :: ""
+} 0.0
+
+CCTK_REAL marker_refine_radius[6] "Marker test: see marker_refine_centre (negative: refine nothing)"
+{
+  *:* :: ""
+} -1.0
+
+CCTK_REAL marker_refine_shift[3] "Marker test: shift of the level 0 centre after the initial time, to regrid"
+{
+  *:* :: ""
+} 0.0

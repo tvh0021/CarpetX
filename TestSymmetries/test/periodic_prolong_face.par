@@ -1,12 +1,15 @@
-# Prolongation next to a periodic boundary: a refined level that touches the
-# lower x boundary only, while the copies of the boundary points on the upper
-# side of every periodic boundary are marked.
+# Prolongation next to a periodic boundary, second-order (default).
+#
+# The copies of the boundary points on the upper side of every periodic
+# boundary are marked with a nonzero value. The refined level touches the lower
+# x boundary only. After the first step its box moves and also touches the
+# lower y boundary, so the level is regridded.
 #
 # TestSymmetries_MarkerCheck aborts if a point of the refined level, ghosts
 # included, is not zero: it was then interpolated from the opposite side's copy
-# of a boundary point.
+# of a boundary point. It checks the new level when it is created, after its
+# ghosts are synchronized, and after the level is regridded.
 ActiveThorns = "
-    BoxInBox
     CarpetX
     IOUtil
     TestSymmetries
@@ -15,7 +18,7 @@ ActiveThorns = "
 Cactus::cctk_show_schedule = "no"
 Cactus::presync_mode = "mixed-error"
 
-Cactus::cctk_itlast = 0
+Cactus::cctk_itlast = 2
 
 TestSymmetries::test_periodic_marker = 1
 
@@ -44,13 +47,17 @@ CarpetX::max_grid_size_z = 8
 CarpetX::max_num_levels = 2
 CarpetX::regrid_error_threshold = 0.9
 
-BoxInBox::num_regions = 1
-BoxInBox::num_levels_1 = 2
-BoxInBox::position_x_1 = -1.0
-BoxInBox::position_y_1 = 0.0
-BoxInBox::position_z_1 = 0.0
-BoxInBox::shape_1 = "cube"
-BoxInBox::radius_1 = [ -1.0, 0.5 ]
+# Refine x in [-1,0], y and z in [-0.5,+0.5]: the driver adds one cell around
+# the chosen cells and rounds outwards to the blocking factor.
+TestSymmetries::marker_refine_centre[0] = -0.6875
+TestSymmetries::marker_refine_centre[1] = 0.0
+TestSymmetries::marker_refine_centre[2] = 0.0
+TestSymmetries::marker_refine_radius[0] = 0.19
+TestSymmetries::marker_refine_radius[1] = 0.2
+TestSymmetries::marker_refine_radius[2] = 0.2
+# After the initial time: y in [-1,0]
+TestSymmetries::marker_refine_shift[1] = -0.5
+CarpetX::regrid_every = 1
 
 CarpetX::ghost_size = 3
 
