@@ -99,6 +99,26 @@ void check_silo_no_multi_tl(const std::vector<bool> &group_mask,
                   int(groupdata.mfab.size()));
   }
 }
+
+// Silo files hold no grid scalars and no grid arrays
+void warn_silo_no_arrays(const std::vector<bool> &group_mask,
+                         const char *const operation) {
+  static bool did_warn = false;
+  if (did_warn)
+    return;
+  for (int gi = 0; gi < CCTK_NumGroups(); ++gi) {
+    if (!group_mask.at(gi) || !ghext->globaldata.arraygroupdata.at(gi))
+      continue;
+    did_warn = true;
+    CCTK_VWARN(CCTK_WARN_ALERT,
+               "Silo %s leaves out grid scalars and grid arrays (for example "
+               "group \"%s\"). After recovery they are unset, and the run "
+               "stops when a thorn reads one that it has not set again. Use "
+               "\"openpmd\" for checkpoints.",
+               operation, CCTK_FullGroupName(gi));
+    return;
+  }
+}
 } // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -222,7 +242,8 @@ void RecoverGH(const cGH *restrict cctkGH) {
           if (CCTK_GroupTypeI(gi) != CCTK_GF)
             continue;
           const auto *const gd = leveldata.groupdata.at(gi).get();
-          if (gd)
+          // An evolved group without storage has no bands
+          if (gd && !gd->mfab.empty())
             leveldata.build_bands(*gd);
         }
   }
@@ -242,6 +263,7 @@ void RecoverGH(const cGH *restrict cctkGH) {
 
 #ifdef HAVE_CAPABILITY_Silo
     check_silo_no_multi_tl(group_enabled, "recovery");
+    warn_silo_no_arrays(group_enabled, "recovery");
     InputSilo(cctkGH, group_enabled, recover_dir, recover_file);
 #else
     CCTK_VERROR("CarpetX::recover_method is set to \"silo\", but Silo "
@@ -653,10 +675,22 @@ int postponed_checkpoint_iteration = -1;
 // Whether a checkpoint written now holds everything needed to continue the run.
 // With subcycling, all levels are at the same time only once every
 // 2^(levels-1) iterations. In between, the checkpoint also holds the iteration
-// number of each level and the time interpolation data, but not the coarse
-// fluxes that refluxing needs.
+// number of each level and the time interpolation data. That is enough if the
+// levels are at no more than two different times (see num_level_times) and
+// the run does not reflux: the coarse fluxes that refluxing needs are not in
+// the checkpoint.
 bool CheckpointIsComplete() {
-  return all_levels_synchronized() || !any_group_is_refluxed();
+  const int ntimes = num_level_times();
+  return ntimes == 1 || (ntimes == 2 && !any_group_is_refluxed());
+}
+
+// Why CheckpointIsComplete is false, as the end of a sentence
+const char *WhyCheckpointIsIncomplete() {
+  return any_group_is_refluxed()
+             ? "a run that refluxes can only continue from a checkpoint at "
+               "which all refinement levels are aligned"
+             : "a run can only continue from a checkpoint at which the "
+               "refinement levels are at no more than two different times";
 }
 } // namespace
 
@@ -741,6 +775,7 @@ void Checkpoint(const cGH *const restrict cctkGH) {
       return enabled;
     }();
     check_silo_no_multi_tl(checkpoint_group, "checkpoint");
+    warn_silo_no_arrays(checkpoint_group, "checkpoint");
     OutputSilo(cctkGH, checkpoint_group, checkpoint_dir, checkpoint_file,
                /*is_checkpoint=*/true);
 #else
@@ -856,9 +891,8 @@ extern "C" void CarpetX_Checkpoint(CCTK_ARGUMENTS) {
       checkpoint_was_postponed) {
     if (!CheckpointIsComplete()) {
       if (!checkpoint_was_postponed) {
-        CCTK_VINFO("Postponing the checkpoint due at iteration %d to the next "
-                   "iteration at which all refinement levels are aligned",
-                   cctk_iteration);
+        CCTK_VINFO("Postponing the checkpoint due at iteration %d: %s",
+                   cctk_iteration, WhyCheckpointIsIncomplete());
         postponed_checkpoint_iteration = cctk_iteration;
       }
       return;
@@ -896,13 +930,13 @@ extern "C" void CarpetX_CheckpointTerminate(CCTK_ARGUMENTS) {
             : std::string("This run has not written any checkpoint");
     CCTK_VWARN(CCTK_WARN_ALERT,
                "NOT writing the %s checkpoint: the run ends at iteration %d, "
-               "where the refinement levels are not aligned, and a run that "
-               "refluxes cannot continue from such a checkpoint. %s. With "
-               "subcycling and %d levels, the levels are aligned every %d "
-               "iterations",
+               "where the refinement levels are at %d different times, and %s. "
+               "%s. With subcycling and %d levels, the levels are aligned "
+               "every %d iterations",
                checkpoint_on_terminate ? "final (IO::checkpoint_on_terminate)"
                                        : "postponed",
-               cctk_iteration, last_checkpoint.c_str(), ghext->num_levels(),
+               cctk_iteration, num_level_times(), WhyCheckpointIsIncomplete(),
+               last_checkpoint.c_str(), ghext->num_levels(),
                1 << (ghext->num_levels() - 1));
     return;
   }

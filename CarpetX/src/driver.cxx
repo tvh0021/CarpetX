@@ -1157,7 +1157,23 @@ bool all_levels_synchronized() {
   return true;
 }
 
+int num_level_times() {
+  if (!ghext->use_subcycling)
+    return 1;
+  std::vector<rat64> iterations;
+  for (const auto &patchdata : ghext->patchdata)
+    for (const auto &leveldata : patchdata.leveldata)
+      if (std::find(iterations.begin(), iterations.end(),
+                    leveldata.iteration) == iterations.end())
+        iterations.push_back(leveldata.iteration);
+  return int(iterations.size());
+}
+
 bool any_group_is_refluxed() {
+  DECLARE_CCTK_PARAMETERS;
+  // The flux registers exist whether or not they are used
+  if (!do_reflux)
+    return false;
   for (const auto &patchdata : ghext->patchdata)
     for (const auto &leveldata : patchdata.leveldata)
       for (const auto &groupdata : leveldata.groupdata)

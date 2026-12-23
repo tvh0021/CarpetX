@@ -1220,6 +1220,12 @@ int Initialise(tFleshConfig *config) {
                   "refinement levels were not aligned. A run that refluxes "
                   "cannot continue from it. Recover from another checkpoint",
                   cctkGH->cctk_iteration);
+    if (num_level_times() > 2)
+      CCTK_VERROR("The checkpoint at iteration %d was written while the "
+                  "refinement levels were at %d different times. A run can "
+                  "only continue from a checkpoint with at most two. Recover "
+                  "from another checkpoint",
+                  cctkGH->cctk_iteration, num_level_times());
 
     active_levels = std::optional<active_levels_t>();
 

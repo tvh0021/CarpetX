@@ -604,10 +604,27 @@ extern std::unique_ptr<GHExt> ghext;
 // false, the fine consumer bands hold mid-cycle state that must be serialized.
 bool all_levels_synchronized();
 
-// True iff any group is refluxed. Refluxing a coarse level needs the fluxes of
-// its current time step, which are not evolved variables and usually not in the
-// checkpoint. A run that refluxes can therefore only continue from a checkpoint
-// at which all levels are synchronized.
+// Number of different subcycling iterations (times) the levels are at. 1 iff
+// all levels are synchronized, and always 1 without subcycling.
+//
+// A run can continue from a checkpoint only if this is at most 2. With two
+// times, the levels form a coarse set and a fine set, each aligned within
+// itself. Recovery then rebuilds the boundary of the coarsest level of the fine
+// set from the time interpolation data. With three or more times, a level in
+// between is neither stepped at recovery nor aligned with its parent, and its
+// boundary would be taken from the wrong time.
+//
+// A variable that is not in the checkpoint and that a fine level reads from
+// its parent while it steps (through a SYNC in its right-hand side) is unset
+// after such a recovery, and the run stops with a message that names the
+// group. That thorn must checkpoint the variable.
+int num_level_times();
+
+// True iff the run refluxes (CarpetX::do_reflux) and has a group with fluxes.
+// Refluxing a coarse level needs the fluxes of its current time step, which are
+// not evolved variables and usually not in the checkpoint. A run that refluxes
+// can therefore only continue from a checkpoint at which all levels are
+// synchronized.
 bool any_group_is_refluxed();
 
 // Subcycling consumer-band kinds serialized at unsynchronized checkpoints:
