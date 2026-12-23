@@ -74,19 +74,19 @@ static void FillPeriodicGhosts(MultiFab &mfab, const Geometry &geom) {
     mfab.FillBoundary(0, mfab.nComp(), mfab.nGrowVect(), period);
 }
 
-// The periodic directions in which a copy into `mfab` and `nghosts` of its
-// ghosts reaches a boundary plane with shared points. In the other directions
-// each point has only one source.
-static std::vector<int> SharedPeriodicDirections(const MultiFab &mfab,
+// The periodic directions in which `ba`, grown by `nghosts`, reaches a boundary
+// plane with shared points. In the other directions a copy into this region has
+// only one source for each point.
+static std::vector<int> SharedPeriodicDirections(const BoxArray &ba,
                                                  const IntVect &nghosts,
                                                  const Geometry &geom) {
   std::vector<int> dirs;
-  if (!geom.isAnyPeriodic() || mfab.is_cell_centered())
+  if (!geom.isAnyPeriodic() || ba.ixType().cellCentered())
     return dirs;
-  const Box domain = convert(geom.Domain(), mfab.ixType());
-  const Box region = grow(mfab.boxArray().minimalBox(), nghosts);
+  const Box domain = convert(geom.Domain(), ba.ixType());
+  const Box region = grow(ba.minimalBox(), nghosts);
   for (int d = 0; d < 3; ++d)
-    if (geom.isPeriodic(d) && mfab.ixType().nodeCentered(d) &&
+    if (geom.isPeriodic(d) && ba.ixType().nodeCentered(d) &&
         (region.smallEnd(d) <= domain.smallEnd(d) ||
          region.bigEnd(d) >= domain.bigEnd(d)))
       dirs.push_back(d);
@@ -102,7 +102,8 @@ static std::vector<int> SharedPeriodicDirections(const MultiFab &mfab,
 static void PeriodicCopy_nowait(MultiFab &dst, const MultiFab &src,
                                 const IntVect &nghosts, const Geometry &geom) {
   const std::vector<Periodicity> order =
-      PeriodicCopyOrder(geom, SharedPeriodicDirections(dst, nghosts, geom));
+      PeriodicCopyOrder(
+          geom, SharedPeriodicDirections(dst.boxArray(), nghosts, geom));
   for (std::size_t n = 0; n + 1 < order.size(); ++n)
     dst.ParallelCopy(src, 0, 0, dst.nComp(),
                      IntVect{0} /* don't use source ghosts */, nghosts,
@@ -411,6 +412,65 @@ void FillPatch_CopyToBand(MultiFab &band, const MultiFab &mfab,
   assert(band.nComp() == mfab.nComp());
   PeriodicCopy_nowait(band, mfab, IntVect{0} /* a band has no ghosts */, geom);
   band.ParallelCopy_finish();
+}
+
+void CopyRestrictedAcrossPeriodicBoundary(MultiFab &mfab,
+                                          const BoxArray &restricted,
+                                          const Geometry &geom) {
+  assert(restricted.ixType() == mfab.ixType());
+  const std::vector<int> dirs =
+      SharedPeriodicDirections(restricted, IntVect{0}, geom);
+  if (dirs.empty())
+    return;
+  const Box domain = convert(geom.Domain(), mfab.ixType());
+
+  // The points that already have their value. These are never overwritten.
+  BoxArray done = restricted;
+
+  // In PeriodicCopyOrder the last copy that reaches a point wins. Go backwards
+  // instead and let the first one win. The last entry does not shift.
+  const std::vector<Periodicity> order = PeriodicCopyOrder(geom, dirs);
+  for (std::size_t n = order.size() - 1; n-- > 0;) {
+    // The shifts by exactly these directions, up or down in each of them
+    std::vector<int> shift_dirs;
+    for (const int d : dirs)
+      if (order[n].intVect()[d] != 0)
+        shift_dirs.push_back(d);
+
+    BoxList filled(mfab.ixType());
+    for (int signs = 0; signs < (1 << shift_dirs.size()); ++signs) {
+      IntVect shift{0};
+      for (std::size_t i = 0; i < shift_dirs.size(); ++i) {
+        const int d = shift_dirs[i];
+        shift[d] = (signs & (1 << i) ? -1 : +1) * geom.Domain().length(d);
+      }
+
+      // The points on the boundary planes that lack a value and whose image
+      // has one
+      BoxList targets(mfab.ixType());
+      for (int b = 0; b < int(restricted.size()); ++b) {
+        const Box box = amrex::shift(restricted[b], shift) & domain;
+        if (box.ok())
+          targets.join(done.complementIn(box));
+      }
+      if (targets.isEmpty())
+        continue;
+      filled.join(targets);
+
+      // Fetch the values at the images, then move them to the targets
+      BoxArray images(targets);
+      images.shift(-shift);
+      MultiFab values(images, DistributionMapping(images), mfab.nComp(), 0);
+      values.ParallelCopy(mfab, 0, 0, mfab.nComp());
+      values.shift(shift);
+      mfab.ParallelCopy(values, 0, 0, mfab.nComp());
+    }
+
+    if (filled.isNotEmpty()) {
+      filled.join(done.boxList());
+      done = BoxArray(std::move(filled));
+    }
+  }
 }
 
 // Band-to-band prolongation for the subcycling RK k-stages. This reuses the
