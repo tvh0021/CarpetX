@@ -8,6 +8,7 @@
 
 #include <cctk.h>
 #include <cctk_Parameters.h>
+#include <util_Table.h>
 
 #include <AMReX_MultiFabUtil.H>
 
@@ -139,6 +140,15 @@ static std::vector<int> collect_restrictable_groups() {
     }
   }
   return groups;
+}
+
+// Whether the group carries an explicit tag restrict="no". Groups without the
+// tag are restricted during a sync, whatever their checkpoint flag says.
+static bool restriction_forbidden(const int gi) {
+  char buf[8];
+  const int iret = Util_TableGetString(CCTK_GroupTagsTableI(gi), sizeof buf,
+                                       buf, "restrict");
+  return iret >= 0 && CCTK_EQUALS(buf, "no");
 }
 
 // =======================================================================
@@ -302,9 +312,14 @@ int SyncGroupsByDirI(const cGH *restrict cctkGH, int numgroups,
   }
 
   if (restrict_during_sync) {
+    // A group tagged restrict="no" keeps the coarse level's own values.
+    std::vector<int> restrict_groups;
+    for (const int gi : groups)
+      if (!restriction_forbidden(gi))
+        restrict_groups.push_back(gi);
     active_levels->loop_fine_to_coarse([&](const auto &leveldata) {
       if (leveldata.level < ghext->num_levels() - 1)
-        Restrict(cctkGH, leveldata.level, groups);
+        Restrict(cctkGH, leveldata.level, restrict_groups);
     });
     // FIXME: cannot call POSTRESTRICT since this could contain a SYNC leading
     // to an infinite loop. This means that outer boundaries will be left
