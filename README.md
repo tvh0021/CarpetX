@@ -1,4 +1,4 @@
-> **CarpetX for AsterX resistive mode, version 1.2.0.** The release is tag `resistive/v1.2.0` on branch `resistive/v1`; development continues on `resistive/next`. Read [README-resistive.md](README-resistive.md) and [ODESolvers/README.md](ODESolvers/README.md) for the resistive-mode and IMEX additions. The rest of this file is the CarpetX README.
+> **CarpetX for AsterX resistive mode, version 0.2.3.** The release is tag `resistive/v0.2.3` on branch `resistive/stable`; development continues on `resistive/next`. Read [README-resistive.md](README-resistive.md) and [ODESolvers/README.md](ODESolvers/README.md) for the resistive-mode and IMEX additions. The rest of this file is the CarpetX README.
 
 # [CarpetX](https://github.com/eschnett/CarpetX)
 
