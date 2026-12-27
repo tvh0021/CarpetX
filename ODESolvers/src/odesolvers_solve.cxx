@@ -23,11 +23,6 @@ extern "C" void ODESolvers_InitConstants(CCTK_ARGUMENTS) {
                 "with Driver::use_subcycling; it runs on the unigrid driver "
                 "only",
                 method, nstages);
-  // The light stage base is implemented in the unigrid IMEX driver only.
-  if (use_subcycling && CCTK_EQUALS(imex_stage_base_poststep, "light"))
-    CCTK_ERROR("ODESolvers::imex_stage_base_poststep = \"light\" is not "
-               "supported with Driver::use_subcycling; it runs on the "
-               "unigrid driver only");
   CarpetX::ghext->num_rk_stages = nstages;
 }
 
@@ -173,7 +168,6 @@ extern "C" void ODESolvers_Solve(CCTK_ARGUMENTS) {
     *const_cast<CCTK_REAL *>(&cctkGH->cctk_delta_time) = dt;
     var.check_valid(make_valid_int(),
                     "ODESolvers after calling ODESolvers_ImplicitStep");
-    mark_invalid(dep_groups);
   };
   // t = t_0 + c
   // var = a_0 * var + \Sum_i a_i * var_i
@@ -210,19 +204,29 @@ extern "C" void ODESolvers_Solve(CCTK_ARGUMENTS) {
     fks.reserve(nstages);
     gks.reserve(nstages);
 
-    // imex_stage_base_poststep = "light" (gpu4 D1, ledger K014(2)): before an
-    // implicit solve (a_imp[s][s] != 0) the stage base runs
-    // ODESolvers_PreImplicitStep instead of ODESolvers_PostStep. That group
-    // only syncs var and applies its outer boundary conditions and prepares
-    // linear inputs (no primitive recovery). The solve still reads the
-    // dependents of var (e.g. the HydroBaseX primitives as its seed), so the
-    // stage base keeps them valid with the values of the previous stage
-    // instead of invalidating them; the implicit step invalidates them as
-    // usual, and the PostStep that follows it recomputes them. Between
-    // define_stage_base and the implicit step only ODESolvers_PreImplicitStep
-    // and ODESolvers_ImplicitStep run, so the stale-but-valid window is
-    // confined to those two groups.
-    const bool light_base = CCTK_EQUALS(imex_stage_base_poststep, "light");
+    // imex_stage_base_poststep = "light": an implicit stage runs the group
+    // ODESolvers_PreImplicitStep on its base (ghosts, outer boundaries, linear
+    // inputs) and ODESolvers_PostImplicitStep on the solved state, instead of
+    // ODESolvers_PostStep on both. The implicit step leaves the dependents of
+    // the solved state, so they stay valid from stage to stage. It reads the
+    // primitives of the previous stage as its first guess.
+    // An evolved group whose implicit step does this has the tag
+    // implicit_step_sets_dependents.
+    // The full group also runs where that does not suffice: if the dependents
+    // include the metric (an evolved spacetime), or if an outer face has
+    // neither a symmetry nor a boundary condition (scheduled routines then set
+    // ghosts at the time of the stage). A metric that ADMBaseX_SetADMVars sets
+    // as a function of time without evolving it is not refreshed at the stages.
+    bool light = false;
+    for (const int gi : var_groups)
+      light |= Util_TableQueryValueInfo(CCTK_GroupTagsTableI(gi), nullptr,
+                                        nullptr,
+                                        "implicit_step_sets_dependents") == 1;
+    light &= CCTK_EQUALS(imex_stage_base_poststep, "light");
+    for (const int gi : dep_groups)
+      light &= !CCTK_EQUALS(CCTK_GroupImplementationI(gi), "ADMBaseX");
+    for (const auto *const groupdata : var.groupdatas)
+      light &= groupdata->all_faces_have_symmetries_or_boundaries();
     const auto define_stage_base = [&](const int stage) {
       vector<CCTK_REAL> factors;
       vector<const statecomp_t *> srcs;
@@ -243,7 +247,7 @@ extern "C" void ODESolvers_Solve(CCTK_ARGUMENTS) {
       statecomp_t::lincomb(var, 0.0, factors, srcs, make_valid_int());
       var.check_valid(make_valid_int(),
                       "ODESolvers after defining IMEX stage base");
-      if (!(light_base && a_imp.at(stage).at(stage) != 0))
+      if (!light || a_imp.at(stage).at(stage) == 0)
         mark_invalid(dep_groups);
     };
 
@@ -255,19 +259,19 @@ extern "C" void ODESolvers_Solve(CCTK_ARGUMENTS) {
       *const_cast<CCTK_REAL *>(&cctkGH->cctk_time) = old_time + c_imp * dt;
       // A type-A tableau (c_imp[0] != 0) also solves at its first stage.
       const CCTK_REAL diag = a_imp.at(stage).at(stage);
-      if (stage > 0 || c_imp != 0) {
+      if (stage > 0)
+        define_stage_base(stage);
+      if (light && diag != 0) {
+        // The first stage starts from the state of the last step, with
+        // everything that follows from it.
         if (stage > 0)
-          define_stage_base(stage);
-        if (light_base && diag != 0) {
           CallScheduleGroup(cctkGH, "ODESolvers_PreImplicitStep");
-          var.check_valid(make_valid_all(),
-                          "ODESolvers after calling ODESolvers_PreImplicitStep "
-                          "(imex_stage_base_poststep = \"light\": the group "
-                          "must sync and apply outer boundary conditions to "
-                          "every group of the state vector)");
-        } else {
-          CallScheduleGroup(cctkGH, "ODESolvers_PostStep");
-        }
+        var.check_valid(make_valid_all(),
+                        "ODESolvers before the implicit step (after "
+                        "ODESolvers_PreImplicitStep, which must sync and apply "
+                        "outer boundary conditions to the state vector)");
+      } else if (stage > 0 || c_imp != 0) {
+        CallScheduleGroup(cctkGH, "ODESolvers_PostStep");
       }
 
       statecomp_t g;
@@ -281,6 +285,8 @@ extern "C" void ODESolvers_Solve(CCTK_ARGUMENTS) {
         // everywhere to keep var valid for the following calls.
         const auto base = copy_state(var, make_valid_all());
         calcimplicitstep(stage + 1, diag * dt);
+        if (!light)
+          mark_invalid(dep_groups);
 
         // The effective implicit operator is the diagonal solve itself.
         // Numerical projections performed by PostStep must not enter the
@@ -300,9 +306,11 @@ extern "C" void ODESolvers_Solve(CCTK_ARGUMENTS) {
 
       // The explicit operator need not have the implicit stage's time.
       // Refresh boundary data and dependents there. After an implicit solve,
-      // PostStep is always needed to restore var in the ghosts.
+      // var always has to be restored in the ghosts.
       *const_cast<CCTK_REAL *>(&cctkGH->cctk_time) = old_time + c_exp * dt;
-      if (diag != 0 || c_exp != c_imp)
+      if (light && diag != 0)
+        CallScheduleGroup(cctkGH, "ODESolvers_PostImplicitStep");
+      else if (diag != 0 || c_exp != c_imp)
         CallScheduleGroup(cctkGH, "ODESolvers_PostStep");
 
       calcrhs(stage + 1);

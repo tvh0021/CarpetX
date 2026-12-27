@@ -72,12 +72,14 @@ variables need not lie exactly on that manifold. The next first implicit stage
 relaxes them again. This distinction matters when examining output flux
 speckles; it is not permission to append an unweighted implicit projection.
 
-Setting `ODESolvers::imex_stage_base_poststep = "light"` (default `"full"`)
-runs `ODESolvers_PreImplicitStep` instead of the full `ODESolvers_PostStep`
-before implicit stage solves. Use `"light"` only on fixed spacetimes where
-every evolved group syncs and fills outer boundaries inside
-`ODESolvers_PreImplicitStep`; evolving spacetimes (`Z4cow`, `Z4c`) require
-`"full"`.
+`ODESolvers::imex_stage_base_poststep = "light"` (the default) runs
+`ODESolvers_PreImplicitStep` before and `ODESolvers_PostImplicitStep` after an
+implicit stage solve, instead of `ODESolvers_PostStep` both times. It needs an
+evolved group with the tag `implicit_step_sets_dependents`, whose implicit step
+also leaves the dependents of the solved state. The driver uses
+`ODESolvers_PostStep` both times without such a group, with an evolved
+spacetime (`Z4cow`, `Z4c`), with an outer face that has neither a symmetry nor
+a boundary condition, under subcycling, and with `"full"`.
 
 Run the source-reading math checks without a Cactus build:
 
