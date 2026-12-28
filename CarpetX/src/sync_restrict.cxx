@@ -13,6 +13,8 @@
 #include <AMReX_MultiFabUtil.H>
 
 #include <cassert>
+#include <memory>
+#include <optional>
 #include <sstream>
 #include <vector>
 
@@ -183,7 +185,6 @@ SyncGroupsByDirIProlongateOnly_impl(const cGH *restrict cctkGH, int numgroups,
   // parallelization happens within AMReX and within our boundary
   // conditions. This is not efficient.
 
-  task_manager tasks1;
   task_manager tasks2;
   task_manager tasks3;
   task_manager tasks4;
@@ -192,6 +193,8 @@ SyncGroupsByDirIProlongateOnly_impl(const cGH *restrict cctkGH, int numgroups,
     active_levels->loop_serially([&](auto &restrict leveldata) {
       auto &restrict groupdata = *leveldata.groupdata.at(gi);
       assert(!groupdata.mfab.empty());
+      const amrex::Geometry &geom =
+          ghext->patchdata.at(leveldata.patch).amrcore->Geom(leveldata.level);
 
       // We always sync all directions.
       // tl_arg >= 0 syncs only that timelevel; tl_arg = -1 syncs every
@@ -222,34 +225,24 @@ SyncGroupsByDirIProlongateOnly_impl(const cGH *restrict cctkGH, int numgroups,
       auto &restrict coarsegroupdata = *coarseleveldata.groupdata.at(gi);
       assert(!coarsegroupdata.mfab.empty());
       assert(coarsegroupdata.numvars == groupdata.numvars);
+      const amrex::Geometry &coarse_geom =
+          ghext->patchdata.at(leveldata.patch).amrcore->Geom(level - 1);
 
       amrex::Interpolater *const interpolator = groupdata.interpolator;
 
       for (int tl = tl_lo; tl < tl_hi; ++tl) {
 
-        tasks1.submit_serially([&tasks2, &tasks3, &tasks4, &leveldata,
-                                &groupdata, &coarsegroupdata, interpolator,
-                                tl]() {
-          FillPatch_ProlongateOnly(tasks2, tasks3, tasks4, groupdata,
-                                   coarsegroupdata, *groupdata.mfab.at(tl),
-                                   *coarsegroupdata.mfab.at(tl),
-                                   ghext->patchdata.at(leveldata.patch)
-                                       .amrcore->Geom(leveldata.level),
-                                   ghext->patchdata.at(leveldata.patch)
-                                       .amrcore->Geom(leveldata.level - 1),
-                                   interpolator, groupdata.bcrecs);
-        });
+        FillPatch_ProlongateOnly(tasks2, tasks3, tasks4, groupdata,
+                                 coarsegroupdata, *groupdata.mfab.at(tl),
+                                 *coarsegroupdata.mfab.at(tl), geom,
+                                 coarse_geom, interpolator, groupdata.bcrecs);
 
       } // for tl
     });
   } // for gi
 
-  tasks1.run_tasks_serially();
-  synchronize();
   tasks2.run_tasks_serially();
-  synchronize();
   tasks3.run_tasks_serially();
-  synchronize();
   tasks4.run_tasks_serially();
   synchronize();
 
@@ -403,7 +396,6 @@ int SyncGroupsByDirI(const cGH *restrict cctkGH, int numgroups,
   // parallelization happens within AMReX and within our boundary
   // conditions. This is not efficient.
 
-  task_manager tasks1;
   task_manager tasks2;
   task_manager tasks3;
   task_manager tasks4;
@@ -412,6 +404,8 @@ int SyncGroupsByDirI(const cGH *restrict cctkGH, int numgroups,
     active_levels->loop_serially([&](auto &restrict leveldata) {
       auto &restrict groupdata = *leveldata.groupdata.at(gi);
       assert(!groupdata.mfab.empty());
+      const amrex::Geometry &geom =
+          ghext->patchdata.at(leveldata.patch).amrcore->Geom(leveldata.level);
 
       // We always sync all directions.
       // If there is more than one time level, then we don't sync the
@@ -438,11 +432,7 @@ int SyncGroupsByDirI(const cGH *restrict cctkGH, int numgroups,
         // Copy from adjacent boxes on same level
 
         for (int tl = 0; tl < sync_tl; ++tl) {
-          tasks1.submit_serially([&tasks2, &leveldata, &groupdata, tl]() {
-            FillPatch_Sync(tasks2, groupdata, *groupdata.mfab.at(tl),
-                           ghext->patchdata.at(leveldata.patch)
-                               .amrcore->Geom(leveldata.level));
-          });
+          FillPatch_Sync(tasks2, groupdata, *groupdata.mfab.at(tl), geom);
         } // for tl
 
       } else { // if leveldata.level > 0
@@ -455,23 +445,18 @@ int SyncGroupsByDirI(const cGH *restrict cctkGH, int numgroups,
         auto &restrict coarsegroupdata = *coarseleveldata.groupdata.at(gi);
         assert(!coarsegroupdata.mfab.empty());
         assert(coarsegroupdata.numvars == groupdata.numvars);
+        const amrex::Geometry &coarse_geom =
+            ghext->patchdata.at(leveldata.patch).amrcore->Geom(level - 1);
 
         amrex::Interpolater *const interpolator = groupdata.interpolator;
 
         for (int tl = 0; tl < sync_tl; ++tl) {
 
-          tasks1.submit_serially([&tasks2, &tasks3, &tasks4, &leveldata,
-                                  &groupdata, &coarsegroupdata, interpolator,
-                                  tl]() {
-            FillPatch_ProlongateGhosts(tasks2, tasks3, tasks4, groupdata,
-                                       coarsegroupdata, *groupdata.mfab.at(tl),
-                                       *coarsegroupdata.mfab.at(tl),
-                                       ghext->patchdata.at(leveldata.patch)
-                                           .amrcore->Geom(leveldata.level),
-                                       ghext->patchdata.at(leveldata.patch)
-                                           .amrcore->Geom(leveldata.level - 1),
-                                       interpolator, groupdata.bcrecs);
-          });
+          FillPatch_ProlongateGhosts(tasks2, tasks3, tasks4, groupdata,
+                                     coarsegroupdata, *groupdata.mfab.at(tl),
+                                     *coarsegroupdata.mfab.at(tl), geom,
+                                     coarse_geom, interpolator,
+                                     groupdata.bcrecs);
 
         } // for tl
 
@@ -479,12 +464,8 @@ int SyncGroupsByDirI(const cGH *restrict cctkGH, int numgroups,
     });
   } // for gi
 
-  tasks1.run_tasks_serially();
-  synchronize();
   tasks2.run_tasks_serially();
-  synchronize();
   tasks3.run_tasks_serially();
-  synchronize();
   tasks4.run_tasks_serially();
   synchronize();
 
@@ -569,7 +550,6 @@ int SyncGroupsByDirISubcycling(const cGH *restrict cctkGH, int numgroups,
   // parallelization happens within AMReX and within our boundary
   // conditions. This is not efficient.
 
-  task_manager tasks1;
   task_manager tasks2;
   task_manager tasks3;
   task_manager tasks4;
@@ -578,6 +558,8 @@ int SyncGroupsByDirISubcycling(const cGH *restrict cctkGH, int numgroups,
     active_levels->loop_serially([&](auto &restrict leveldata) {
       auto &restrict groupdata = *leveldata.groupdata.at(gi);
       assert(!groupdata.mfab.empty());
+      const amrex::Geometry &geom =
+          ghext->patchdata.at(leveldata.patch).amrcore->Geom(leveldata.level);
 
       // We always sync all directions.
       // If there is more than one time level, then we don't sync the
@@ -590,11 +572,7 @@ int SyncGroupsByDirISubcycling(const cGH *restrict cctkGH, int numgroups,
         // Copy from adjacent boxes on same level
 
         for (int tl = 0; tl < sync_tl; ++tl) {
-          tasks1.submit_serially([&tasks2, &leveldata, &groupdata, tl]() {
-            FillPatch_Sync(tasks2, groupdata, *groupdata.mfab.at(tl),
-                           ghext->patchdata.at(leveldata.patch)
-                               .amrcore->Geom(leveldata.level));
-          });
+          FillPatch_Sync(tasks2, groupdata, *groupdata.mfab.at(tl), geom);
         } // for tl
 
       } else { // if leveldata.level > 0
@@ -605,6 +583,8 @@ int SyncGroupsByDirISubcycling(const cGH *restrict cctkGH, int numgroups,
         auto &restrict coarsegroupdata = *coarseleveldata.groupdata.at(gi);
         assert(!coarsegroupdata.mfab.empty());
         assert(coarsegroupdata.numvars == groupdata.numvars);
+        const amrex::Geometry &coarse_geom =
+            ghext->patchdata.at(leveldata.patch).amrcore->Geom(level - 1);
 
         const bool evolving_subiter =
             groupdata.do_evolve && leveldata.iteration > 0;
@@ -612,11 +592,7 @@ int SyncGroupsByDirISubcycling(const cGH *restrict cctkGH, int numgroups,
         if (evolving_subiter) {
           // Copy from adjacent boxes on same level only
           for (int tl = 0; tl < sync_tl; ++tl) {
-            tasks1.submit_serially([&tasks2, &leveldata, &groupdata, tl]() {
-              FillPatch_Sync(tasks2, groupdata, *groupdata.mfab.at(tl),
-                             ghext->patchdata.at(leveldata.patch)
-                                 .amrcore->Geom(leveldata.level));
-            });
+            FillPatch_Sync(tasks2, groupdata, *groupdata.mfab.at(tl), geom);
           } // for tl
         } else {
           // Copy from adjacent boxes on same level, and interpolate
@@ -649,18 +625,11 @@ int SyncGroupsByDirISubcycling(const cGH *restrict cctkGH, int numgroups,
             const amrex::MultiFab *const cmfab_old =
                 do_blend ? coarsegroupdata.mfab.at(1).get() : nullptr;
             const CCTK_REAL tl_w_new = do_blend ? w_new : CCTK_REAL(1);
-            tasks1.submit_serially([&tasks2, &tasks3, &tasks4, &leveldata,
-                                    &groupdata, &coarsegroupdata, interpolator,
-                                    tl, cmfab_old, tl_w_new]() {
-              FillPatch_ProlongateGhosts(
-                  tasks2, tasks3, tasks4, groupdata, coarsegroupdata,
-                  *groupdata.mfab.at(tl), *coarsegroupdata.mfab.at(tl),
-                  ghext->patchdata.at(leveldata.patch)
-                      .amrcore->Geom(leveldata.level),
-                  ghext->patchdata.at(leveldata.patch)
-                      .amrcore->Geom(leveldata.level - 1),
-                  interpolator, groupdata.bcrecs, cmfab_old, tl_w_new);
-            });
+            FillPatch_ProlongateGhosts(tasks2, tasks3, tasks4, groupdata,
+                                       coarsegroupdata, *groupdata.mfab.at(tl),
+                                       *coarsegroupdata.mfab.at(tl), geom,
+                                       coarse_geom, interpolator,
+                                       groupdata.bcrecs, cmfab_old, tl_w_new);
           } // for tl
         }
 
@@ -668,12 +637,8 @@ int SyncGroupsByDirISubcycling(const cGH *restrict cctkGH, int numgroups,
     });
   } // for gi
 
-  tasks1.run_tasks_serially();
-  synchronize();
   tasks2.run_tasks_serially();
-  synchronize();
   tasks3.run_tasks_serially();
-  synchronize();
   tasks4.run_tasks_serially();
   synchronize();
 
@@ -769,13 +734,14 @@ int SyncGroupsByDirIGhostOnly(const cGH *restrict cctkGH, int numgroups,
   // parallelization happens within AMReX and within our boundary
   // conditions. This is not efficient.
 
-  task_manager tasks1;
   task_manager tasks2;
 
   for (const int gi : groups) {
     active_levels->loop_serially([&](auto &restrict leveldata) {
       auto &restrict groupdata = *leveldata.groupdata.at(gi);
       assert(!groupdata.mfab.empty());
+      const amrex::Geometry &geom =
+          ghext->patchdata.at(leveldata.patch).amrcore->Geom(leveldata.level);
 
       // We always sync all directions.
       // tl_arg >= 0 syncs only that timelevel; tl_arg = -1 syncs every
@@ -789,17 +755,11 @@ int SyncGroupsByDirIGhostOnly(const cGH *restrict cctkGH, int numgroups,
 
       // Copy from adjacent boxes on same level
       for (int tl = tl_lo; tl < tl_hi; ++tl) {
-        tasks1.submit_serially([&tasks2, &leveldata, &groupdata, tl]() {
-          FillPatch_Sync(tasks2, groupdata, *groupdata.mfab.at(tl),
-                         ghext->patchdata.at(leveldata.patch)
-                             .amrcore->Geom(leveldata.level));
-        });
+        FillPatch_Sync(tasks2, groupdata, *groupdata.mfab.at(tl), geom);
       } // for tl
     });
   } // for gi
 
-  tasks1.run_tasks_serially();
-  synchronize();
   tasks2.run_tasks_serially();
   synchronize();
 
@@ -938,6 +898,9 @@ static void Restrict_impl(const cGH *cctkGH, int level,
       const active_levels_t active_levels(level, level + 1, patch, patch + 1);
       const active_levels_t active_fine_levels(level + 1, level + 2, patch,
                                                patch + 1);
+      // The copies to the coarse level, done together for all groups, and what
+      // follows them
+      task_manager tasks;
 
       for (const int gi : groups) {
         cGroup group;
@@ -989,6 +952,25 @@ static void Restrict_impl(const cGH *cctkGH, int level,
           {
             static Timer timer("Restrict::average_down");
             Interval interval(timer);
+            // Where the boxes differ, average into a buffer that has the
+            // boxes of the fine level, then copy, as AMReX does
+            const amrex::MultiFab &fmfab = *finegroupdata.mfab.at(tl);
+            amrex::MultiFab &cmfab = *groupdata.mfab.at(tl);
+            const amrex::BoxArray restricted =
+                amrex::coarsen(fmfab.boxArray(), reffact);
+            std::shared_ptr<amrex::MultiFab> buffer;
+            std::optional<amrex::Gpu::NoSyncRegion> no_sync;
+            if (restricted != cmfab.boxArray() ||
+                fmfab.DistributionMap() != cmfab.DistributionMap()) {
+              buffer = std::make_shared<amrex::MultiFab>(
+                  restricted, fmfab.DistributionMap(), groupdata.numvars, 0);
+              tasks.submit_copy(
+                  cmfab, *buffer,
+                  cmfab.getCPC(amrex::IntVect{0}, *buffer, amrex::IntVect{0},
+                               amrex::Periodicity::NonPeriodic()));
+              no_sync.emplace(); // the copy waits for all groups
+            }
+            amrex::MultiFab &average = buffer ? *buffer : cmfab;
 #warning                                                                       \
     "TODO: Allow different restriction operators, and ensure this is conservative"
             // rank: 0: vertex, 1: edge, 2: face, 3: volume
@@ -997,54 +979,52 @@ static void Restrict_impl(const cGH *cctkGH, int level,
               rank += groupdata.indextype.at(d);
             switch (rank) {
             case 0:
-              average_down_nodal(*finegroupdata.mfab.at(tl),
-                                 *groupdata.mfab.at(tl), reffact);
+              average_down_nodal(fmfab, average, reffact);
               break;
             case 1:
-              average_down_edges(*finegroupdata.mfab.at(tl),
-                                 *groupdata.mfab.at(tl), reffact);
+              average_down_edges(fmfab, average, reffact);
               break;
             case 2:
-              average_down_faces(*finegroupdata.mfab.at(tl),
-                                 *groupdata.mfab.at(tl), reffact);
+              average_down_faces(fmfab, average, reffact);
               break;
             case 3:
-              average_down(*finegroupdata.mfab.at(tl), *groupdata.mfab.at(tl),
-                           0, groupdata.numvars, reffact);
+              average_down(fmfab, average, 0, groupdata.numvars, reffact);
               break;
             default:
               assert(0);
             }
 
-            // Shared points on a periodic boundary: also set the copies that
-            // are not under the fine level
-            const amrex::Geometry &geom = patchdata.amrcore->Geom(level);
-            if (rank < 3 && geom.isAnyPeriodic())
-              CopyRestrictedAcrossPeriodicBoundary(
-                  *groupdata.mfab.at(tl),
-                  amrex::coarsen(finegroupdata.mfab.at(tl)->boxArray(),
-                                 reffact),
-                  geom);
+            tasks.submit_serially([&patchdata, &groupdata, &cmfab,
+                                   &active_levels, gi, tl, level, rank,
+                                   nan_handling, restricted, buffer,
+                                   do_validity_tracking]() {
+              // Shared points on a periodic boundary: also set the copies that
+              // are not under the fine level
+              const amrex::Geometry &geom = patchdata.amrcore->Geom(level);
+              if (rank < 3 && geom.isAnyPeriodic())
+                CopyRestrictedAcrossPeriodicBoundary(cmfab, restricted, geom);
+
+              if (!do_validity_tracking)
+                return;
+              // TODO: Also remember old why_valid for interior?
+              for (int vi = 0; vi < groupdata.numvars; ++vi) {
+                // Should we mark ghosts and maybe outer boundaries as
+                // valid as well?
+                groupdata.valid.at(tl).at(vi).set_invalid(
+                    make_valid_outer() | make_valid_ghosts(),
+                    []() { return "Restrict"; });
+                poison_invalid_gf(active_levels, gi, vi, tl);
+                check_valid_gf(active_levels, gi, vi, tl, nan_handling, []() {
+                  return "Restrict on coarse level after restricting";
+                });
+              }
+            });
           }
 #endif
 
-          if (do_validity_tracking) {
-            // TODO: Also remember old why_valid for interior?
-            for (int vi = 0; vi < groupdata.numvars; ++vi) {
-              // Should we mark ghosts and maybe outer boundaries as
-              // valid as well?
-              groupdata.valid.at(tl).at(vi).set_invalid(
-                  make_valid_outer() | make_valid_ghosts(),
-                  []() { return "Restrict"; });
-              poison_invalid_gf(active_levels, gi, vi, tl);
-              check_valid_gf(active_levels, gi, vi, tl, nan_handling, []() {
-                return "Restrict on coarse level after restricting";
-              });
-            }
-          }
-
         } // for tl
       } // for gi
+      tasks.run_tasks_serially();
     } // if level exists
   } // for patchdata
 }
