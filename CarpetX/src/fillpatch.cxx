@@ -98,8 +98,8 @@ static std::vector<int> SharedPeriodicDirections(const BoxArray &ba,
 // takes its own side's copy if `src` has one, and the opposite side's copy
 // otherwise, see PeriodicCopyOrder. Without shared points on a periodic
 // boundary this is a single copy with the full periodicity. The last copy is
-// submitted to `tasks` if given. Otherwise the caller must call
-// ParallelCopy_finish.
+// submitted to `tasks` if given, or done at once between equal boxes. Otherwise
+// the caller must call ParallelCopy_finish.
 static void PeriodicCopy_nowait(MultiFab &dst, const MultiFab &src,
                                 const IntVect &nghosts, const Geometry &geom,
                                 task_manager *const tasks = nullptr) {
@@ -113,6 +113,16 @@ static void PeriodicCopy_nowait(MultiFab &dst, const MultiFab &src,
                      IntVect{0} /* don't use source ghosts */, nghosts,
                      order[n]);
   if (tasks) {
+    // As in ParallelCopy, equal boxes are copied onto each other. The regions
+    // of getCPC would also give a shared point the neighbour's value.
+    if (nghosts == IntVect{0} && !order.back().isAnyPeriodic() &&
+        dst.boxArray() == src.boxArray() &&
+        dst.DistributionMap() == src.DistributionMap()) {
+      synchronize(); // the caller may have left kernels running
+      MultiFab::Copy(dst, src, 0, 0, dst.nComp(), 0);
+      synchronize(); // no other wait follows if nothing is submitted
+      return;
+    }
     tasks->submit_copy(dst, src,
                        dst.getCPC(nghosts, src, IntVect{0}, order.back()));
     return;
