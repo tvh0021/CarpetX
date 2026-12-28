@@ -1,5 +1,7 @@
 #include "solve.hxx"
 
+#include <map>
+
 namespace ODESolvers {
 using namespace std;
 
@@ -23,8 +25,88 @@ extern "C" void ODESolvers_InitConstants(CCTK_ARGUMENTS) {
                 "with Driver::use_subcycling; it runs on the unigrid driver "
                 "only",
                 method, nstages);
+  // The light stage base is implemented in the unigrid IMEX driver only.
+  if (use_subcycling && CCTK_EQUALS(imex_stage_base_poststep, "light"))
+    CCTK_ERROR("ODESolvers::imex_stage_base_poststep = \"light\" is not "
+               "supported with Driver::use_subcycling; it runs on the "
+               "unigrid driver only");
   CarpetX::ghext->num_rk_stages = nstages;
 }
+
+namespace {
+
+using routines_t = std::map<void *, const cFunctionData *>;
+
+// The routines of a schedule group. None of them is called.
+routines_t scheduled_routines(cGH *const cctkGH, const char *const group) {
+  static routines_t found;
+  found.clear();
+  CCTK_ScheduleTraverse(group, cctkGH,
+                        [](void *function, cFunctionData *attribute, void *) {
+                          found.emplace(function, attribute);
+                          return 1; // no SYNC on exit
+                        });
+  return found;
+}
+
+// An implicit stage has two paths. The full one runs ODESolvers_PostStep on
+// the stage base and on the solved state. The short one runs
+// ODESolvers_PreImplicitStep on the base (ghosts, outer boundaries, linear
+// inputs) and ODESolvers_PostImplicitStep on the solved state.
+// The short path is safe if nothing that it leaves out can change the state:
+// - an evolved group has the tag implicit_step_sets: the dependents that the
+//   implicit step of its thorn (the solving thorn) leaves for the solved state;
+// - no other thorn writes in ODESolvers_ImplicitStep;
+// - every routine that another thorn has in ODESolvers_PostStep also runs in
+//   one of the two short groups, or its thorn is in the tag
+//   implicit_step_static_thorns: what it sets does not change within a step.
+//   An evolved spacetime, a metric or a boundary value that depends on time,
+//   and any hook that the solving thorn does not know thus take the full path;
+// - every outer face has a symmetry or a boundary condition of the driver
+//   (otherwise scheduled routines set the ghosts at the time of the stage).
+// Returns the first condition that fails, or nothing.
+std::string full_poststep_reason(cGH *const cctkGH, const statecomp_t &var,
+                                 const vector<int> &var_groups) {
+  DECLARE_CCTK_PARAMETERS;
+  if (CCTK_EQUALS(imex_stage_base_poststep, "full"))
+    return "imex_stage_base_poststep = \"full\"";
+  for (const auto *const groupdata : var.groupdatas)
+    if (!groupdata->all_faces_have_symmetries_or_boundaries())
+      return "an outer face has no boundary condition";
+  static const std::string schedule_reason = [&]() -> std::string {
+    std::string solver, static_thorns;
+    for (const int gi : var_groups) {
+      if (get_group_dependents(gi, "implicit_step_sets").empty())
+        continue;
+      solver = CCTK_GroupImplementationI(gi);
+      char buf[1000] = "";
+      Util_TableGetString(CCTK_GroupTagsTableI(gi), sizeof buf, buf,
+                          "implicit_step_static_thorns");
+      static_thorns = " " + std::string(buf) + " ";
+    }
+    if (solver.empty())
+      return "no evolved group has the tag implicit_step_sets";
+    const auto foreign = [&](const cFunctionData *const f) {
+      return !CCTK_EQUALS(solver.c_str(), CCTK_ThornImplementation(f->thorn));
+    };
+    const auto name = [](const cFunctionData *const f) {
+      return std::string(f->thorn) + "::" + f->routine;
+    };
+    for (const auto &[_, f] : scheduled_routines(cctkGH, "ODESolvers_ImplicitStep"))
+      if (foreign(f) && f->n_WritesClauses > 0)
+        return name(f) + " writes in ODESolvers_ImplicitStep";
+    routines_t kept = scheduled_routines(cctkGH, "ODESolvers_PreImplicitStep");
+    kept.merge(scheduled_routines(cctkGH, "ODESolvers_PostImplicitStep"));
+    for (const auto &[function, f] : scheduled_routines(cctkGH, "ODESolvers_PostStep"))
+      if (foreign(f) && !kept.count(function) &&
+          static_thorns.find(" " + std::string(f->thorn) + " ") == std::string::npos)
+        return name(f) + " runs in ODESolvers_PostStep only";
+    return "";
+  }();
+  return schedule_reason;
+}
+
+} // namespace
 
 extern "C" void ODESolvers_Solve(CCTK_ARGUMENTS) {
   DECLARE_CCTK_ARGUMENTS_ODESolvers_Solve;
@@ -204,29 +286,24 @@ extern "C" void ODESolvers_Solve(CCTK_ARGUMENTS) {
     fks.reserve(nstages);
     gks.reserve(nstages);
 
-    // imex_stage_base_poststep = "light": an implicit stage runs the group
-    // ODESolvers_PreImplicitStep on its base (ghosts, outer boundaries, linear
-    // inputs) and ODESolvers_PostImplicitStep on the solved state, instead of
-    // ODESolvers_PostStep on both. The implicit step leaves the dependents of
-    // the solved state, so they stay valid from stage to stage. It reads the
-    // primitives of the previous stage as its first guess.
-    // An evolved group whose implicit step does this has the tag
-    // implicit_step_sets_dependents.
-    // The full group also runs where that does not suffice: if the dependents
-    // include the metric (an evolved spacetime), or if an outer face has
-    // neither a symmetry nor a boundary condition (scheduled routines then set
-    // ghosts at the time of the stage). A metric that ADMBaseX_SetADMVars sets
-    // as a function of time without evolving it is not refreshed at the stages.
-    bool light = false;
+    // Whether the stages take the short path, see full_poststep_reason. They
+    // start from the primitives of the previous stage as a first guess, so the
+    // dependents that the implicit step sets stay valid from stage to stage.
+    // All others are invalid from the stage base on, as on the full path.
+    const std::string reason = full_poststep_reason(cctkGH, var, var_groups);
+    const bool light = reason.empty();
+    static std::string reported = "-";
+    if (reason != reported)
+      CCTK_VINFO("Implicit stages run %s%s%s",
+                 light ? "ODESolvers_PreImplicitStep and "
+                         "ODESolvers_PostImplicitStep"
+                       : "ODESolvers_PostStep",
+                 light ? "" : ": ", reason.c_str());
+    reported = reason;
+    vector<int> unset_groups = dep_groups;
     for (const int gi : var_groups)
-      light |= Util_TableQueryValueInfo(CCTK_GroupTagsTableI(gi), nullptr,
-                                        nullptr,
-                                        "implicit_step_sets_dependents") == 1;
-    light &= CCTK_EQUALS(imex_stage_base_poststep, "light");
-    for (const int gi : dep_groups)
-      light &= !CCTK_EQUALS(CCTK_GroupImplementationI(gi), "ADMBaseX");
-    for (const auto *const groupdata : var.groupdatas)
-      light &= groupdata->all_faces_have_symmetries_or_boundaries();
+      for (const int set : get_group_dependents(gi, "implicit_step_sets"))
+        std::erase(unset_groups, set);
     const auto define_stage_base = [&](const int stage) {
       vector<CCTK_REAL> factors;
       vector<const statecomp_t *> srcs;
@@ -247,8 +324,8 @@ extern "C" void ODESolvers_Solve(CCTK_ARGUMENTS) {
       statecomp_t::lincomb(var, 0.0, factors, srcs, make_valid_int());
       var.check_valid(make_valid_int(),
                       "ODESolvers after defining IMEX stage base");
-      if (!light || a_imp.at(stage).at(stage) == 0)
-        mark_invalid(dep_groups);
+      mark_invalid(light && a_imp.at(stage).at(stage) != 0 ? unset_groups
+                                                           : dep_groups);
     };
 
     for (int stage = 0; stage < nstages; ++stage) {

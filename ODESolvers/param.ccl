@@ -21,9 +21,10 @@ KEYWORD method "ODE solver method" STEERABLE=always
 
 KEYWORD imex_stage_base_poststep "What runs before and after the implicit step of a stage" STEERABLE=never
 {
-  "light" :: "ODESolvers_PreImplicitStep and ODESolvers_PostImplicitStep where the evolved thorn supports it, see odesolvers_solve.cxx; not under subcycling"
+  "auto" :: "\"light\" with a method, a driver and thorns that support it, see odesolvers_solve.cxx, otherwise \"full\""
+  "light" :: "ODESolvers_PreImplicitStep and ODESolvers_PostImplicitStep; as \"auto\", but refused under subcycling and with a warning for an explicit method"
   "full" :: "ODESolvers_PostStep both times"
-} "light"
+} "auto"
 
 BOOLEAN verbose "Verbose output" STEERABLE=always
 {
