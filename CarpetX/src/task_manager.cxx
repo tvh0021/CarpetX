@@ -8,6 +8,7 @@
 
 #include <cassert>
 #include <cstddef>
+#include <limits>
 #include <map>
 
 namespace CarpetX {
@@ -18,6 +19,16 @@ using tag_t = amrex::Array4CopyTag<CCTK_REAL>;
 // The number of values that a tag copies
 std::size_t num_values(const tag_t &tag) {
   return tag.dbox.numPts() * tag.dfab.nComp();
+}
+
+// The length of a message, which MPI takes as an int
+int message_length(const CCTK_REAL *const begin, const CCTK_REAL *const end,
+                   const int rank) {
+  if (end - begin > std::numeric_limits<int>::max())
+    CCTK_VERROR("The ghost exchange with process %d has %td values in one "
+                "message, but MPI takes at most %d. Use more processes.",
+                rank, end - begin, std::numeric_limits<int>::max());
+  return int(end - begin);
 }
 
 // Without `disjoint`, two tags may write the same point. The last one wins; on
@@ -118,7 +129,9 @@ void task_manager::run_copies() {
       unpack_tags.push_back(tag);
     }
     requests.push_back(
-        ParallelDescriptor::Arecv(message, ptr - message, rank, mpi_tag).req());
+        ParallelDescriptor::Arecv(message, message_length(message, ptr, rank),
+                                  rank, mpi_tag)
+            .req());
   }
   for (auto &[rank, tags] : sends)
     for (tag_t &tag : tags) {
@@ -131,7 +144,9 @@ void task_manager::run_copies() {
     const CCTK_REAL *const message = tags.front().dfab.p;
     const CCTK_REAL *const end = tags.back().dfab.p + num_values(tags.back());
     requests.push_back(
-        ParallelDescriptor::Asend(message, end - message, rank, mpi_tag).req());
+        ParallelDescriptor::Asend(message, message_length(message, end, rank),
+                                  rank, mpi_tag)
+            .req());
   }
 
   // Where a local and a received region overlap, the received one wins
