@@ -303,7 +303,8 @@ extern "C" void ODESolvers_Solve(CCTK_ARGUMENTS) {
     vector<int> unset_groups = dep_groups;
     for (const int gi : var_groups)
       for (const int set : get_group_dependents(gi, "implicit_step_sets"))
-        std::erase(unset_groups, set);
+        unset_groups.erase(std::remove(unset_groups.begin(), unset_groups.end(), set),
+                           unset_groups.end());
     const auto define_stage_base = [&](const int stage) {
       vector<CCTK_REAL> factors;
       vector<const statecomp_t *> srcs;
