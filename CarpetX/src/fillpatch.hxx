@@ -18,9 +18,9 @@ void FillPatch_Sync(task_manager &tasks2,
 // exchange that also gives shared nodal points one value).
 // When do_sync=false, only performs coarse-to-fine interpolation.
 //
-// Runs in three phases: tasks2 finishes the same-level sync and starts the
-// coarse copy, tasks3 interpolates and starts the fine copy, tasks4 finishes
-// it. Callers run tasks2, tasks3 and tasks4 in that order.
+// Runs in three phases: tasks2 does the same-level sync, tasks3 copies the
+// coarse data and interpolates, tasks4 copies the result into the ghosts.
+// Callers run tasks2, tasks3 and tasks4 in that order, then synchronize.
 //
 // Optional time-blend: when cmfab_old != nullptr and w_new != 1, the coarse
 // patch is filled as w_new*cmfab + (1-w_new)*cmfab_old before interpolation.

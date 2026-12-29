@@ -97,17 +97,36 @@ static std::vector<int> SharedPeriodicDirections(const BoxArray &ba,
 // periodic boundaries as well. A point of `dst` on a periodic boundary plane
 // takes its own side's copy if `src` has one, and the opposite side's copy
 // otherwise, see PeriodicCopyOrder. Without shared points on a periodic
-// boundary this is a single copy with the full periodicity. The caller must
-// call ParallelCopy_finish.
+// boundary this is a single copy with the full periodicity. The last copy is
+// submitted to `tasks` if given, or done at once between equal boxes. Otherwise
+// the caller must call ParallelCopy_finish.
 static void PeriodicCopy_nowait(MultiFab &dst, const MultiFab &src,
-                                const IntVect &nghosts, const Geometry &geom) {
+                                const IntVect &nghosts, const Geometry &geom,
+                                task_manager *const tasks = nullptr) {
   const std::vector<Periodicity> order =
       PeriodicCopyOrder(
           geom, SharedPeriodicDirections(dst.boxArray(), nghosts, geom));
+  if (order.size() > 1)
+    synchronize(); // the caller may have left kernels running
   for (std::size_t n = 0; n + 1 < order.size(); ++n)
     dst.ParallelCopy(src, 0, 0, dst.nComp(),
                      IntVect{0} /* don't use source ghosts */, nghosts,
                      order[n]);
+  if (tasks) {
+    // As in ParallelCopy, equal boxes are copied onto each other. The regions
+    // of getCPC would also give a shared point the neighbour's value.
+    if (nghosts == IntVect{0} && !order.back().isAnyPeriodic() &&
+        dst.boxArray() == src.boxArray() &&
+        dst.DistributionMap() == src.DistributionMap()) {
+      synchronize(); // the caller may have left kernels running
+      MultiFab::Copy(dst, src, 0, 0, dst.nComp(), 0);
+      synchronize(); // no other wait follows if nothing is submitted
+      return;
+    }
+    tasks->submit_copy(dst, src,
+                       dst.getCPC(nghosts, src, IntVect{0}, order.back()));
+    return;
+  }
   dst.ParallelCopy_nowait(src, 0, 0, dst.nComp(),
                           IntVect{0} /* don't use source ghosts */, nghosts,
                           order.back());
@@ -115,8 +134,25 @@ static void PeriodicCopy_nowait(MultiFab &dst, const MultiFab &src,
 
 // Copy the valid points of the coarse level into a buffer for prolongation
 static void CopyCoarsePatch_nowait(MultiFab &patch, const MultiFab &cmfab,
-                                   const Geometry &cgeom) {
-  PeriodicCopy_nowait(patch, cmfab, patch.nGrowVect(), cgeom);
+                                   const Geometry &cgeom,
+                                   task_manager *const tasks = nullptr) {
+  PeriodicCopy_nowait(patch, cmfab, patch.nGrowVect(), cgeom, tasks);
+}
+
+// Same-level ghost exchange, see FillPatch_Sync. Returns whether the ghosts
+// across periodic boundaries are left to FillPeriodicGhosts.
+static bool SubmitSameLevelCopy(task_manager &tasks, MultiFab &mfab,
+                                const Geometry &geom) {
+  const bool seam_exempt = geom.isAnyPeriodic() && !mfab.is_cell_centered();
+  // The regions of FillBoundaryAndSync
+  tasks.submit_copy(mfab, mfab,
+                    mfab.getFB(mfab.nGrowVect(),
+                               seam_exempt ? Periodicity::NonPeriodic()
+                                           : geom.periodicity(),
+                               /*cross=*/false,
+                               /*enforce_periodicity_only=*/false,
+                               /*override_sync=*/true));
+  return seam_exempt;
 }
 
 void FillPatch_Sync(task_manager &tasks2,
@@ -135,12 +171,8 @@ void FillPatch_Sync(task_manager &tasks2,
   // purpose, and one value would erase that jump. FillPeriodicGhosts then
   // fills the ghosts so that a ghost point on a periodic boundary plane takes
   // its own side's copy.
-  const bool seam_exempt = geom.isAnyPeriodic() && !mfab.is_cell_centered();
-  mfab.FillBoundaryAndSync_nowait(0, mfab.nComp(), mfab.nGrowVect(),
-                                  seam_exempt ? Periodicity::NonPeriodic()
-                                              : geom.periodicity());
+  const bool seam_exempt = SubmitSameLevelCopy(tasks2, mfab, geom);
   tasks2.submit_serially([&groupdata, &mfab, &geom, seam_exempt]() {
-    mfab.FillBoundaryAndSync_finish();
     if (seam_exempt)
       FillPeriodicGhosts(mfab, geom);
     groupdata.apply_boundary_conditions(mfab);
@@ -174,51 +206,35 @@ void FillPatch_Prolongate(
   const FabArrayBase::FPinfo &fpc = FabArrayBase::TheFPinfo(
       mfab, mfab, nghosts, coarsener, fgeom, cgeom, index_space);
 
-  // Same-level ghost exchange (only when do_sync). This also gives shared
-  // nodal points one value, as in FillPatch_Sync, and likewise leaves the
-  // copies on a periodic boundary alone; the ghosts across it are filled
-  // after the prolongation (tasks4), or below if there is none.
-  const bool seam_exempt = fgeom.isAnyPeriodic() && !mfab.is_cell_centered();
-  if (do_sync)
-    mfab.FillBoundaryAndSync_nowait(0, mfab.nComp(), mfab.nGrowVect(),
-                                    seam_exempt ? Periodicity::NonPeriodic()
-                                                : fgeom.periodicity());
-
   if (fpc.ba_crse_patch.empty()) {
     // There is no coarser level for our boundaries, i.e. there is no
     // prolongation.
-
-    // Early-exit cleanup (only when do_sync)
-    if (do_sync) {
-      tasks2.submit_serially([&groupdata, &mfab, &fgeom, seam_exempt]() {
-        mfab.FillBoundaryAndSync_finish();
-        // As in FillPatch_Sync
-        if (seam_exempt)
-          FillPeriodicGhosts(mfab, fgeom);
-        groupdata.apply_boundary_conditions(mfab);
-      });
-    }
+    if (do_sync)
+      FillPatch_Sync(tasks2, groupdata, mfab, fgeom);
     return;
   }
+
+  // Same-level ghost exchange. This also gives shared nodal points one value,
+  // as in FillPatch_Sync, and likewise leaves the copies on a periodic boundary
+  // alone; the ghosts across it are filled after the prolongation (tasks4).
+  if (do_sync)
+    SubmitSameLevelCopy(tasks2, mfab, fgeom);
 
   // Prolongate from the next coarser level. Apply the boundary
   // conditions after the prolongation is done (because symmetry
   // boundary conditions might require prolongated points).
 
-  // The coarse level's own sync in this batch can now overwrite its shared
-  // valid points, and the copy below reads coarse valid points. Start the copy
-  // only in tasks2, which runs every level's sync finish in level order, so
-  // that level L-1 has been reconciled before level L reads it. Otherwise two
+  // The coarse level's own sync in this batch can overwrite its shared valid
+  // points, and the copy below reads coarse valid points. Submit the copy only
+  // in tasks2, which runs after every level's same-level copy. Otherwise two
   // fine boxes could interpolate from two different copies of one coarse
   // point.
   tasks2.submit_serially([&tasks3, &tasks4, &groupdata, &coarsegroupdata,
                           &mfab, &cmfab, &cgeom, &fgeom, mapper, &bcrecs, &fpc,
-                          cmfab_old, w_new, do_sync, do_blend]() {
+                          cmfab_old, w_new, do_blend]() {
     const int ncomps = mfab.nComp();
-
-    // Finish same-level sync (only when do_sync)
-    if (do_sync)
-      mfab.FillBoundaryAndSync_finish();
+    // The copies wait for the kernels of all groups and levels
+    [[maybe_unused]] const Gpu::NoSyncRegion no_sync;
 
     // Copy parts of coarse grid into temporary buffer
     MultiFab *const mfab_crse_patch_ptr =
@@ -227,7 +243,7 @@ void FillPatch_Prolongate(
     mf_set_domain_bndry(mfab_crse_patch, cgeom);
 
     // This is not local
-    CopyCoarsePatch_nowait(mfab_crse_patch, cmfab, cgeom);
+    CopyCoarsePatch_nowait(mfab_crse_patch, cmfab, cgeom, &tasks3);
 
     // Optionally copy the old coarse snapshot into a sibling buffer, to be
     // blended with the new one before interpolation. Same lifetime/delete
@@ -237,7 +253,8 @@ void FillPatch_Prolongate(
       mfab_crse_patch_old_ptr =
           new MultiFab(make_mf_crse_patch<MultiFab>(fpc, ncomps));
       mf_set_domain_bndry(*mfab_crse_patch_old_ptr, cgeom);
-      CopyCoarsePatch_nowait(*mfab_crse_patch_old_ptr, *cmfab_old, cgeom);
+      CopyCoarsePatch_nowait(*mfab_crse_patch_old_ptr, *cmfab_old, cgeom,
+                             &tasks3);
     }
 
     tasks3.submit_serially([&tasks4, &groupdata, &coarsegroupdata, &mfab,
@@ -249,16 +266,12 @@ void FillPatch_Prolongate(
       const IntVect ratio{2, 2, 2};
       MultiFab &mfab_crse_patch = *mfab_crse_patch_ptr;
 
-      // Finish copying parts of coarse grid into temporary buffer
-      mfab_crse_patch.ParallelCopy_finish();
-
       // Blend the new and old coarse snapshots in place, in physical time,
       // before applying boundary conditions: applying the (linear) coarse BC
       // after the blend is equivalent to blending the BCs and keeps a single
       // code path.
       if (mfab_crse_patch_old_ptr) {
         MultiFab &mfab_crse_patch_old = *mfab_crse_patch_old_ptr;
-        mfab_crse_patch_old.ParallelCopy_finish();
         const CCTK_REAL w_old = CCTK_REAL(1) - w_new;
         // dst = w_new*new + w_old*old  (elementwise, in place)
         MultiFab::LinComb(mfab_crse_patch, w_new, mfab_crse_patch, 0, w_old,
@@ -266,6 +279,9 @@ void FillPatch_Prolongate(
         delete mfab_crse_patch_old_ptr;
       }
 
+      // As above. The boundary conditions and the interpolation run in the same
+      // stream for each box; the coarse patch is freed in tasks4.
+      [[maybe_unused]] const Gpu::NoSyncRegion no_sync;
       coarsegroupdata.apply_boundary_conditions(mfab_crse_patch);
 
       MultiFab *const mfab_fine_patch_ptr =
@@ -279,16 +295,15 @@ void FillPatch_Prolongate(
                       ratio, mapper, bcrecs, 0);
 
       // Copy fine buffer into destination
-      mfab.ParallelCopy_nowait(
-          mfab_fine_patch, 0, 0, ncomps,
-          IntVect{0} /* don't use any ghosts from the buffer */, nghosts);
+      tasks4.submit_copy(
+          mfab, mfab_fine_patch,
+          mfab.getCPC(nghosts, mfab_fine_patch,
+                      IntVect{0} /* don't use any ghosts from the buffer */,
+                      Periodicity::NonPeriodic()));
 
-      delete mfab_crse_patch_ptr;
-
-      tasks4.submit_serially([&groupdata, &mfab, &fgeom,
+      tasks4.submit_serially([&groupdata, &mfab, &fgeom, mfab_crse_patch_ptr,
                               mfab_fine_patch_ptr]() {
-        // Finish copying fine buffer into destination
-        mfab.ParallelCopy_finish();
+        delete mfab_crse_patch_ptr;
 
         // The prolongation region (FPinfo) excludes same-level boxes but not
         // their periodic images, so the copy above overwrote ghosts across a

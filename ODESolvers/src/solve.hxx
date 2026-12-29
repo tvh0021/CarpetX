@@ -191,13 +191,14 @@ inline int get_group_rhs(const int gi) {
   return rhs;
 }
 
-inline std::vector<int> get_group_dependents(const int gi) {
+inline std::vector<int>
+get_group_dependents(const int gi, const char *const tag = "dependents") {
   assert(gi >= 0);
   const int tags = CCTK_GroupTagsTableI(gi);
   assert(tags >= 0);
   std::vector<char> dependents_buf(1000);
   const int iret = Util_TableGetString(tags, dependents_buf.size(),
-                                       dependents_buf.data(), "dependents");
+                                       dependents_buf.data(), tag);
   if (iret == UTIL_ERROR_TABLE_NO_SUCH_KEY) {
     dependents_buf[0] = '\0'; // default: empty (no DEPENDENTS)
   } else if (iret >= 0) {

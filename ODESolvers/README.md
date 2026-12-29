@@ -72,12 +72,19 @@ variables need not lie exactly on that manifold. The next first implicit stage
 relaxes them again. This distinction matters when examining output flux
 speckles; it is not permission to append an unweighted implicit projection.
 
-Setting `ODESolvers::imex_stage_base_poststep = "light"` (default `"full"`)
-runs `ODESolvers_PreImplicitStep` instead of the full `ODESolvers_PostStep`
-before implicit stage solves. Use `"light"` only on fixed spacetimes where
-every evolved group syncs and fills outer boundaries inside
-`ODESolvers_PreImplicitStep`; evolving spacetimes (`Z4cow`, `Z4c`) require
-`"full"`.
+With `ODESolvers::imex_stage_base_poststep = "auto"` (the default) or `"light"`,
+an implicit stage can run `ODESolvers_PreImplicitStep` before and
+`ODESolvers_PostImplicitStep` after its solve, instead of `ODESolvers_PostStep`
+both times. This needs an evolved group with the tag `implicit_step_sets`, which
+lists the dependents that the implicit step leaves for the solved state. The
+driver uses `ODESolvers_PostStep` both times without such a group, under
+subcycling, if an outer face has neither a symmetry nor a boundary condition, if
+another thorn writes in `ODESolvers_ImplicitStep`, and if a routine of another
+thorn runs in `ODESolvers_PostStep` only (an evolved spacetime, a metric or
+boundary that depends on time, any other hook). Thorns whose routines there do
+not change anything within a step are named in the tag
+`implicit_step_static_thorns`. A log line gives the path and the reason.
+`"light"` is refused under subcycling and warns with an explicit method.
 
 Run the source-reading math checks without a Cactus build:
 
