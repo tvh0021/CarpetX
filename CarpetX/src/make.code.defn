@@ -18,12 +18,23 @@ SRCS =							\
 	mpi_types.cxx					\
 	prolongate_3d_rf2.cxx				\
 	prolongate_3d_rf2_impl_cons.cxx			\
+	prolongate_3d_rf2_impl_cons_o1.cxx		\
 	prolongate_3d_rf2_impl_ddf.cxx			\
+	prolongate_3d_rf2_impl_ddf_o5.cxx		\
+	prolongate_3d_rf2_impl_ddf_o7.cxx		\
 	prolongate_3d_rf2_impl_eno.cxx			\
 	prolongate_3d_rf2_impl_hermite.cxx		\
+	prolongate_3d_rf2_impl_hermite_o7.cxx		\
+	prolongate_3d_rf2_impl_hermite_o9a.cxx		\
+	prolongate_3d_rf2_impl_hermite_o9b.cxx		\
 	prolongate_3d_rf2_impl_minmod.cxx		\
+	prolongate_3d_rf2_impl_minmod_o5.cxx		\
 	prolongate_3d_rf2_impl_natural.cxx		\
+	prolongate_3d_rf2_impl_natural_o5.cxx		\
+	prolongate_3d_rf2_impl_natural_o7.cxx		\
 	prolongate_3d_rf2_impl_poly.cxx			\
+	prolongate_3d_rf2_impl_poly_o5.cxx		\
+	prolongate_3d_rf2_impl_poly_o7.cxx		\
 	prolongate_3d_rf2_impl_poly_cons3lfb.cxx	\
 	prolongate_3d_rf2_impl_poly_cons3lfb_o5.cxx	\
 	prolongate_3d_rf2_impl_poly_eno3lfb.cxx		\

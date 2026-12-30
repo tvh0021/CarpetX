@@ -38,44 +38,10 @@ static prolongate_3d_rf2<CC, CC, VC, POLY, POLY, POLY, 3, 3, 3, FB_NONE>
 static prolongate_3d_rf2<CC, CC, CC, POLY, POLY, POLY, 3, 3, 3, FB_NONE>
     prolongate_poly_3d_rf2_c111_o3;
 
-static prolongate_3d_rf2<VC, VC, VC, POLY, POLY, POLY, 5, 5, 5, FB_NONE>
-    prolongate_poly_3d_rf2_c000_o5;
-static prolongate_3d_rf2<VC, VC, CC, POLY, POLY, POLY, 5, 5, 5, FB_NONE>
-    prolongate_poly_3d_rf2_c001_o5;
-static prolongate_3d_rf2<VC, CC, VC, POLY, POLY, POLY, 5, 5, 5, FB_NONE>
-    prolongate_poly_3d_rf2_c010_o5;
-static prolongate_3d_rf2<VC, CC, CC, POLY, POLY, POLY, 5, 5, 5, FB_NONE>
-    prolongate_poly_3d_rf2_c011_o5;
-static prolongate_3d_rf2<CC, VC, VC, POLY, POLY, POLY, 5, 5, 5, FB_NONE>
-    prolongate_poly_3d_rf2_c100_o5;
-static prolongate_3d_rf2<CC, VC, CC, POLY, POLY, POLY, 5, 5, 5, FB_NONE>
-    prolongate_poly_3d_rf2_c101_o5;
-static prolongate_3d_rf2<CC, CC, VC, POLY, POLY, POLY, 5, 5, 5, FB_NONE>
-    prolongate_poly_3d_rf2_c110_o5;
-static prolongate_3d_rf2<CC, CC, CC, POLY, POLY, POLY, 5, 5, 5, FB_NONE>
-    prolongate_poly_3d_rf2_c111_o5;
-
-static prolongate_3d_rf2<VC, VC, VC, POLY, POLY, POLY, 7, 7, 7, FB_NONE>
-    prolongate_poly_3d_rf2_c000_o7;
-static prolongate_3d_rf2<VC, VC, CC, POLY, POLY, POLY, 7, 7, 7, FB_NONE>
-    prolongate_poly_3d_rf2_c001_o7;
-static prolongate_3d_rf2<VC, CC, VC, POLY, POLY, POLY, 7, 7, 7, FB_NONE>
-    prolongate_poly_3d_rf2_c010_o7;
-static prolongate_3d_rf2<VC, CC, CC, POLY, POLY, POLY, 7, 7, 7, FB_NONE>
-    prolongate_poly_3d_rf2_c011_o7;
-static prolongate_3d_rf2<CC, VC, VC, POLY, POLY, POLY, 7, 7, 7, FB_NONE>
-    prolongate_poly_3d_rf2_c100_o7;
-static prolongate_3d_rf2<CC, VC, CC, POLY, POLY, POLY, 7, 7, 7, FB_NONE>
-    prolongate_poly_3d_rf2_c101_o7;
-static prolongate_3d_rf2<CC, CC, VC, POLY, POLY, POLY, 7, 7, 7, FB_NONE>
-    prolongate_poly_3d_rf2_c110_o7;
-static prolongate_3d_rf2<CC, CC, CC, POLY, POLY, POLY, 7, 7, 7, FB_NONE>
-    prolongate_poly_3d_rf2_c111_o7;
-
 constinit amrex::Interpolater *const prolongate_poly_3d_rf2_c000_o1_ptr = &prolongate_poly_3d_rf2_c000_o1;
 constinit amrex::Interpolater *const prolongate_poly_3d_rf2_c000_o3_ptr = &prolongate_poly_3d_rf2_c000_o3;
-constinit amrex::Interpolater *const prolongate_poly_3d_rf2_c000_o5_ptr = &prolongate_poly_3d_rf2_c000_o5;
-constinit amrex::Interpolater *const prolongate_poly_3d_rf2_c000_o7_ptr = &prolongate_poly_3d_rf2_c000_o7;
+extern const std::array<amrex::Interpolater *, 8> prolongate_poly_3d_rf2_o5_arr;
+extern const std::array<amrex::Interpolater *, 8> prolongate_poly_3d_rf2_o7_arr;
 
 extern const std::map<int, std::array<amrex::Interpolater *, 8> >
     prolongate_poly_3d_rf2{
@@ -101,28 +67,8 @@ extern const std::map<int, std::array<amrex::Interpolater *, 8> >
              &prolongate_poly_3d_rf2_c110_o3,
              &prolongate_poly_3d_rf2_c111_o3,
          }},
-        {5,
-         {
-             &prolongate_poly_3d_rf2_c000_o5,
-             &prolongate_poly_3d_rf2_c001_o5,
-             &prolongate_poly_3d_rf2_c010_o5,
-             &prolongate_poly_3d_rf2_c011_o5,
-             &prolongate_poly_3d_rf2_c100_o5,
-             &prolongate_poly_3d_rf2_c101_o5,
-             &prolongate_poly_3d_rf2_c110_o5,
-             &prolongate_poly_3d_rf2_c111_o5,
-         }},
-        {7,
-         {
-             &prolongate_poly_3d_rf2_c000_o7,
-             &prolongate_poly_3d_rf2_c001_o7,
-             &prolongate_poly_3d_rf2_c010_o7,
-             &prolongate_poly_3d_rf2_c011_o7,
-             &prolongate_poly_3d_rf2_c100_o7,
-             &prolongate_poly_3d_rf2_c101_o7,
-             &prolongate_poly_3d_rf2_c110_o7,
-             &prolongate_poly_3d_rf2_c111_o7,
-         }},
+        {5, prolongate_poly_3d_rf2_o5_arr},
+        {7, prolongate_poly_3d_rf2_o7_arr},
     };
 
 } // namespace CarpetX
