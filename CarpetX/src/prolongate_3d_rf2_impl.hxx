@@ -1208,6 +1208,8 @@ void prolongate_3d_rf2<
     loop_region(
         [=] CCTK_DEVICE(const vect<int, pdim> &ifine) __attribute__((
             __always_inline__, __flatten__)) {
+          // nvcc captures nothing whose first use is inside `if constexpr`
+          amrex::ignore_unused(crse, setfine);
           // Redefine `constexpr` values since they are only captured as
           // `const` by nvcc
           constexpr vect<interpolation_t, pdim> interpolation{INTPI, INTPJ,
@@ -1619,6 +1621,8 @@ void prolongate_interp_per_group_impl(
   loop_region(
       [=] CCTK_DEVICE(const vect<int, pdim> &ifine) __attribute__((
           __always_inline__, __flatten__)) {
+        // nvcc captures nothing whose first use is inside `if constexpr`
+        amrex::ignore_unused(crse, setfine, ncomps);
         // Redefine `constexpr` values since they are only captured as
         // `const` by nvcc
         constexpr vect<interpolation_t, pdim> interpolation{INTPI, INTPJ, INTPK};
