@@ -1747,37 +1747,60 @@ void prolongate_interp_per_group_impl(
           }
         } // if any_use_shift
 
-        std::array<CCTK_REAL, maxncomps> vals;
-        for (int comp = 0; comp < ncomps; ++comp)
-          vals[comp] = call_stencil_3d(
-              [&](const int di, const int dj, const int dk)
-                  __attribute__((__always_inline__, __flatten__)) {
-                    return crse(icrse[0] + di, icrse[1] + dj, icrse[2] + dk,
-                                comp);
-                  },
-              [&](const auto &crse) __attribute__((__always_inline__,
-                                                   __flatten__)) {
-                return interp1d<CENTI, INTPI, ORDERI>()(crse, shift[0], off[0]);
-              },
-              [&](const auto &crse) __attribute__((__always_inline__,
-                                                   __flatten__)) {
-                return interp1d<CENTJ, INTPJ, ORDERJ>()(crse, shift[1], off[1]);
-              },
-              [&](const auto &crse) __attribute__((__always_inline__,
-                                                   __flatten__)) {
-                return interp1d<CENTK, INTPK, ORDERK>()(crse, shift[2], off[2]);
-              });
-
-        std::array<CCTK_REAL, maxncomps> ress;
-
         if constexpr (FB == FB_NONE || ((INTPI != CONS || ORDERI <= 1) &&
                                         (INTPJ != CONS || ORDERJ <= 1) &&
                                         (INTPK != CONS || ORDERK <= 1))) {
 
-          for (int comp = 0; comp < ncomps; ++comp)
-            ress[comp] = vals[comp];
+          for (int comp = 0; comp < ncomps; ++comp) {
+            const CCTK_REAL val = call_stencil_3d(
+                [&](const int di, const int dj, const int dk)
+                    __attribute__((__always_inline__, __flatten__)) {
+                      return crse(icrse[0] + di, icrse[1] + dj, icrse[2] + dk,
+                                  comp);
+                    },
+                [&](const auto &crse) __attribute__((__always_inline__,
+                                                     __flatten__)) {
+                  return interp1d<CENTI, INTPI, ORDERI>()(crse, shift[0],
+                                                          off[0]);
+                },
+                [&](const auto &crse) __attribute__((__always_inline__,
+                                                     __flatten__)) {
+                  return interp1d<CENTJ, INTPJ, ORDERJ>()(crse, shift[1],
+                                                          off[1]);
+                },
+                [&](const auto &crse) __attribute__((__always_inline__,
+                                                     __flatten__)) {
+                  return interp1d<CENTK, INTPK, ORDERK>()(crse, shift[2],
+                                                          off[2]);
+                });
+            setfine(ifine[0], ifine[1], ifine[2], comp, val);
+          }
 
         } else {
+
+          std::array<CCTK_REAL, maxncomps> vals;
+          for (int comp = 0; comp < ncomps; ++comp)
+            vals[comp] = call_stencil_3d(
+                [&](const int di, const int dj, const int dk)
+                    __attribute__((__always_inline__, __flatten__)) {
+                      return crse(icrse[0] + di, icrse[1] + dj, icrse[2] + dk,
+                                  comp);
+                    },
+                [&](const auto &crse) __attribute__((__always_inline__,
+                                                     __flatten__)) {
+                  return interp1d<CENTI, INTPI, ORDERI>()(crse, shift[0],
+                                                          off[0]);
+                },
+                [&](const auto &crse) __attribute__((__always_inline__,
+                                                     __flatten__)) {
+                  return interp1d<CENTJ, INTPJ, ORDERJ>()(crse, shift[1],
+                                                          off[1]);
+                },
+                [&](const auto &crse) __attribute__((__always_inline__,
+                                                     __flatten__)) {
+                  return interp1d<CENTK, INTPK, ORDERK>()(crse, shift[2],
+                                                          off[2]);
+                });
 
           bool need_fallback = false;
           {
@@ -1921,12 +1944,10 @@ void prolongate_interp_per_group_impl(
           }
 
           for (int comp = 0; comp < ncomps; ++comp)
-            ress[comp] = need_fallback ? val_lins[comp] : vals[comp];
+            setfine(ifine[0], ifine[1], ifine[2], comp,
+                    need_fallback ? val_lins[comp] : vals[comp]);
 
         } // if FB != FB_NONE
-
-        for (int comp = 0; comp < ncomps; ++comp)
-          setfine(ifine[0], ifine[1], ifine[2], comp, ress[comp]);
       },
       imin, imax);
 
