@@ -52,6 +52,35 @@ Timer &prolongate_get_timer(std::once_flag &have_timers,
 
 void prolongate_run_tests_1d();
 
+extern amrex::Interpolater *const prolongate_cons_3d_rf2_c111_o0_ptr;
+extern amrex::Interpolater *const prolongate_cons_3d_rf2_c111_o1_ptr;
+extern amrex::Interpolater *const prolongate_ddf_3d_rf2_c001_o1_ptr;
+extern amrex::Interpolater *const prolongate_ddf_3d_rf2_c010_o1_ptr;
+extern amrex::Interpolater *const prolongate_ddf_3d_rf2_c011_o1_ptr;
+extern amrex::Interpolater *const prolongate_ddf_3d_rf2_c100_o1_ptr;
+extern amrex::Interpolater *const prolongate_ddf_3d_rf2_c101_o1_ptr;
+extern amrex::Interpolater *const prolongate_ddf_3d_rf2_c110_o1_ptr;
+extern amrex::Interpolater *const prolongate_natural_3d_rf2_c001_o1_ptr;
+extern amrex::Interpolater *const prolongate_natural_3d_rf2_c001_o3_ptr;
+extern amrex::Interpolater *const prolongate_natural_3d_rf2_c010_o1_ptr;
+extern amrex::Interpolater *const prolongate_natural_3d_rf2_c010_o3_ptr;
+extern amrex::Interpolater *const prolongate_natural_3d_rf2_c011_o1_ptr;
+extern amrex::Interpolater *const prolongate_natural_3d_rf2_c011_o3_ptr;
+extern amrex::Interpolater *const prolongate_natural_3d_rf2_c100_o1_ptr;
+extern amrex::Interpolater *const prolongate_natural_3d_rf2_c100_o3_ptr;
+extern amrex::Interpolater *const prolongate_natural_3d_rf2_c101_o1_ptr;
+extern amrex::Interpolater *const prolongate_natural_3d_rf2_c101_o3_ptr;
+extern amrex::Interpolater *const prolongate_natural_3d_rf2_c110_o1_ptr;
+extern amrex::Interpolater *const prolongate_natural_3d_rf2_c110_o3_ptr;
+extern amrex::Interpolater *const prolongate_natural_3d_rf2_c111_o1_ptr;
+extern amrex::Interpolater *const prolongate_natural_3d_rf2_c111_o3_ptr;
+extern amrex::Interpolater *const prolongate_natural_3d_rf2_c111_o5_ptr;
+extern amrex::Interpolater *const prolongate_natural_3d_rf2_c111_o7_ptr;
+extern amrex::Interpolater *const prolongate_poly_3d_rf2_c000_o1_ptr;
+extern amrex::Interpolater *const prolongate_poly_3d_rf2_c000_o3_ptr;
+extern amrex::Interpolater *const prolongate_poly_3d_rf2_c000_o5_ptr;
+extern amrex::Interpolater *const prolongate_poly_3d_rf2_c000_o7_ptr;
+
 namespace {
 using Arith::any;
 using Arith::vect;
@@ -447,10 +476,35 @@ template <int ORDER> struct interp1d<VC, POLY, ORDER> {
     assert(off == 0 || off == 1);
 #endif
 
+    constexpr int N = ORDER + 1;
+    // For high orders, a single crse() call site avoids exponential inlining in 3D.
+    if constexpr (ORDER >= 5) {
+      const int npts = off == 0 ? 1 : N;
+      const int i0 = off == 0 ? 0 : N / 2 - off;
+      T vals[N];
+      for (int i = 0; i < npts; ++i)
+        vals[i] = crse(i - i0);
+      if (off == 0)
+        return vals[0];
+      constexpr std::array<T, N> cs = coeffs1d<VC, POLY, ORDER, T>::coeffs;
+      T y = 0;
+      for (int i = 0; i < N / 2; ++i) {
+        const int i1 = ORDER - i;
+#ifdef CCTK_DEBUG
+        assert(cs[i1] == cs[i]);
+#endif
+        y += cs[i] * (vals[i] + vals[i1]);
+      }
+#ifdef CCTK_DEBUG
+      using std::isfinite;
+      assert(isfinite(y));
+#endif
+      return y;
+    }
+
     if (off == 0)
       return crse(0);
 
-    constexpr int N = ORDER + 1;
     constexpr std::array<T, N> cs = coeffs1d<VC, POLY, ORDER, T>::coeffs;
     const int i0 = N / 2 - off;
 
@@ -570,10 +624,34 @@ template <int ORDER> struct interp1d<VC, HERMITE, ORDER> {
     assert(off == 0 || off == 1);
 #endif
 
+    constexpr int N = ORDER + 1;
+    if constexpr (ORDER >= 7) {
+      const int npts = off == 0 ? 1 : N;
+      const int i0 = off == 0 ? 0 : N / 2 - off;
+      T vals[N];
+      for (int i = 0; i < npts; ++i)
+        vals[i] = crse(i - i0);
+      if (off == 0)
+        return vals[0];
+      constexpr std::array<T, N> cs = coeffs1d<VC, HERMITE, ORDER, T>::coeffs;
+      T y = 0;
+      for (int i = 0; i < N / 2; ++i) {
+        const int i1 = N - 1 - i;
+#ifdef CCTK_DEBUG
+        assert(cs[i1] == cs[i]);
+#endif
+        y += cs[i] * (vals[i] + vals[i1]);
+      }
+#ifdef CCTK_DEBUG
+      using std::isfinite;
+      assert(isfinite(y));
+#endif
+      return y;
+    }
+
     if (off == 0)
       return crse(0);
 
-    constexpr int N = ORDER + 1;
     constexpr std::array<T, N> cs = coeffs1d<VC, HERMITE, ORDER, T>::coeffs;
     const int i0 = N / 2 - off;
 #ifndef __CUDACC__
@@ -699,7 +777,29 @@ template <int ORDER> struct interp1d<CC, CONS, ORDER> {
 #endif
 
     T y;
-    if constexpr (ORDER % 2 == 0) {
+    if constexpr (ORDER % 2 == 0 && ORDER >= 4) {
+      T vals[N];
+      for (int i = 0; i < N; ++i)
+        vals[i] = crse(i - i0);
+      y = cs[ORDER / 2] * vals[ORDER / 2];
+      if (off == 0) {
+        for (int i = 0; i < ORDER / 2; ++i) {
+          const int i1 = ORDER - i;
+#ifdef CCTK_DEBUG
+          assert(cs[i1] == -cs[i]);
+#endif
+          y += cs[i] * (vals[i] - vals[i1]);
+        }
+      } else {
+        for (int i = 0; i < ORDER / 2; ++i) {
+          const int i1 = ORDER - i;
+#ifdef CCTK_DEBUG
+          assert(cs[i1] == -cs[i]);
+#endif
+          y += cs[i] * (vals[i1] - vals[i]);
+        }
+      }
+    } else if constexpr (ORDER % 2 == 0) {
       if (off == 0) {
         y = cs[ORDER / 2] * crse(ORDER / 2 - i0);
         // Make use of symmetry in coefficients
