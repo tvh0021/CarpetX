@@ -1230,7 +1230,7 @@ void prolongate_3d_rf2<
           // Choose stencil shift
           vect<int, pdim> shift{0, 0, 0};
           constexpr bool any_use_shift = any(use_shift);
-          if (any_use_shift) {
+          if constexpr (any_use_shift) {
             CCTK_REAL min_dd = 1 / CCTK_REAL(0);
             // Loop over all possible shifts
             for (int sk = -maxshift[2]; sk <= +maxshift[2]; ++sk) {
@@ -1245,15 +1245,15 @@ void prolongate_3d_rf2<
                       STENCILI().stencil_radius(si, off[0]),
                       STENCILJ().stencil_radius(sj, off[1]),
                       STENCILK().stencil_radius(sk, off[2])};
-                  if (use_shift[0]) {
+                  if constexpr (use_shift[0]) {
                     stencil_radius[0][0] -= si;
                     stencil_radius[0][1] -= si;
                   }
-                  if (use_shift[1]) {
+                  if constexpr (use_shift[1]) {
                     stencil_radius[1][0] -= sj;
                     stencil_radius[1][1] -= sj;
                   }
-                  if (use_shift[2]) {
+                  if constexpr (use_shift[2]) {
                     stencil_radius[2][0] -= sk;
                     stencil_radius[2][1] -= sk;
                   }
@@ -1262,7 +1262,7 @@ void prolongate_3d_rf2<
                   // looping over the y- and z-directions and finding the
                   // maximum undivided difference there
                   CCTK_REAL ddx = 0;
-                  if (use_shift[0]) {
+                  if constexpr (use_shift[0]) {
                     for (int dk = stencil_radius[2][0];
                          dk <= stencil_radius[2][1]; ++dk) {
                       for (int dj = stencil_radius[1][0];
@@ -1281,7 +1281,7 @@ void prolongate_3d_rf2<
 
                   // Same with y-undivided differences
                   CCTK_REAL ddy = 0;
-                  if (use_shift[1]) {
+                  if constexpr (use_shift[1]) {
                     for (int dk = stencil_radius[2][0];
                          dk <= stencil_radius[2][1]; ++dk) {
                       for (int di = stencil_radius[0][0];
@@ -1300,7 +1300,7 @@ void prolongate_3d_rf2<
 
                   // Same with z-undivided differences
                   CCTK_REAL ddz = 0;
-                  if (use_shift[2]) {
+                  if constexpr (use_shift[2]) {
                     for (int dj = stencil_radius[1][0];
                          dj <= stencil_radius[1][1]; ++dj) {
                       for (int di = stencil_radius[0][0];
@@ -1640,7 +1640,7 @@ void prolongate_interp_per_group_impl(
         // Choose stencil shift
         vect<int, pdim> shift{0, 0, 0};
         constexpr bool any_use_shift = any(use_shift);
-        if (any_use_shift) {
+        if constexpr (any_use_shift) {
           CCTK_REAL min_dd = 1 / CCTK_REAL(0);
           // Loop over all possible shifts
           for (int sk = -maxshift[2]; sk <= +maxshift[2]; ++sk) {
@@ -1655,15 +1655,15 @@ void prolongate_interp_per_group_impl(
                     STENCILI().stencil_radius(si, off[0]),
                     STENCILJ().stencil_radius(sj, off[1]),
                     STENCILK().stencil_radius(sk, off[2])};
-                if (use_shift[0]) {
+                if constexpr (use_shift[0]) {
                   stencil_radius[0][0] -= si;
                   stencil_radius[0][1] -= si;
                 }
-                if (use_shift[1]) {
+                if constexpr (use_shift[1]) {
                   stencil_radius[1][0] -= sj;
                   stencil_radius[1][1] -= sj;
                 }
-                if (use_shift[2]) {
+                if constexpr (use_shift[2]) {
                   stencil_radius[2][0] -= sk;
                   stencil_radius[2][1] -= sk;
                 }
@@ -1672,7 +1672,7 @@ void prolongate_interp_per_group_impl(
                 // looping over the y- and z-directions and finding the
                 // maximum undivided difference there
                 CCTK_REAL ddx = 0;
-                if (use_shift[0]) {
+                if constexpr (use_shift[0]) {
                   for (int comp = 0; comp < ncomps; ++comp) {
                     for (int dk = stencil_radius[2][0];
                          dk <= stencil_radius[2][1]; ++dk) {
@@ -1693,7 +1693,7 @@ void prolongate_interp_per_group_impl(
 
                 // Same with y-undivided differences
                 CCTK_REAL ddy = 0;
-                if (use_shift[1]) {
+                if constexpr (use_shift[1]) {
                   for (int comp = 0; comp < ncomps; ++comp) {
                     for (int dk = stencil_radius[2][0];
                          dk <= stencil_radius[2][1]; ++dk) {
@@ -1714,7 +1714,7 @@ void prolongate_interp_per_group_impl(
 
                 // Same with z-undivided differences
                 CCTK_REAL ddz = 0;
-                if (use_shift[2]) {
+                if constexpr (use_shift[2]) {
                   for (int comp = 0; comp < ncomps; ++comp) {
                     for (int dj = stencil_radius[1][0];
                          dj <= stencil_radius[1][1]; ++dj) {
