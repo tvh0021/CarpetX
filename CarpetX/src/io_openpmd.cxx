@@ -17,7 +17,11 @@
 #include <openPMD/openPMD.hpp>
 
 #ifdef HAVE_CAPABILITY_ADIOS2
+#if __has_include(<adios2/common/ADIOSConfig.h>)
+#include <adios2/common/ADIOSConfig.h>
+#else
 #include <adios2.h>
+#endif
 #endif
 
 #if defined _OPENMP
@@ -49,7 +53,6 @@ static inline int omp_in_parallel() { return 0; }
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <regex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -389,7 +392,9 @@ struct carpetx_openpmd_t {
                                    const int level, const int tl = 0,
                                    const std::string &band = std::string()) {
     std::string groupname = CCTK_FullGroupName(gi);
-    groupname = std::regex_replace(groupname, std::regex("::"), "_");
+    for (std::size_t pos = 0;
+         (pos = groupname.find("::", pos)) != std::string::npos;)
+      groupname.replace(pos, 2, 1, '_');
     for (auto &ch : groupname)
       ch = std::tolower(ch);
     std::ostringstream buf;
@@ -427,7 +432,9 @@ struct carpetx_openpmd_t {
   static std::string make_componentname(const int gi, const int vi) {
     const int v0 = CCTK_FirstVarIndexI(gi);
     std::string varname = CCTK_FullVarName(v0 + vi);
-    varname = std::regex_replace(varname, std::regex("::"), "_");
+    for (std::size_t pos = 0;
+         (pos = varname.find("::", pos)) != std::string::npos;)
+      varname.replace(pos, 2, 1, '_');
     for (auto &ch : varname)
       ch = std::tolower(ch);
     return varname;

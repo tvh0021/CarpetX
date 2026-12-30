@@ -15,7 +15,6 @@
 #include <iomanip>
 #include <limits>
 #include <memory>
-#include <regex>
 #include <set>
 #include <sstream>
 #include <string>
@@ -208,7 +207,9 @@ void OutputTSVold(const cGH *restrict cctkGH) {
       const int tl = 0;
 
       std::string groupname = CCTK_FullGroupName(gi);
-      groupname = regex_replace(groupname, std::regex("::"), "-");
+      for (std::size_t pos = 0;
+           (pos = groupname.find("::", pos)) != std::string::npos;)
+        groupname.replace(pos, 2, 1, '-');
       for (auto &c : groupname)
         c = tolower(c);
       std::ostringstream buf;
@@ -762,7 +763,9 @@ void OutputTSV(const cGH *restrict cctkGH) {
           continue;
       }
       std::string groupname = CCTK_FullGroupName(gi);
-      groupname = regex_replace(groupname, std::regex("::"), "-");
+      for (std::size_t pos = 0;
+           (pos = groupname.find("::", pos)) != std::string::npos;)
+        groupname.replace(pos, 2, 1, '-');
       for (auto &ch : groupname)
         ch = tolower(ch);
       std::ostringstream buf;

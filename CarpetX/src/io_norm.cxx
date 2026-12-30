@@ -16,7 +16,6 @@
 #include <iomanip>
 #include <limits>
 #include <mutex>
-#include <regex>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -130,7 +129,9 @@ void OutputNorms(const cGH *restrict cctkGH) {
 
         std::ostringstream buf;
         std::string groupname = CCTK_FullGroupName(gi);
-        groupname = std::regex_replace(groupname, std::regex("::"), "-");
+        for (std::size_t pos = 0;
+             (pos = groupname.find("::", pos)) != std::string::npos; pos += 1)
+          groupname.replace(pos, 2, "-");
         for (auto &ch : groupname)
           ch = std::tolower(ch);
         buf << out_dir << "/norms/" << groupname << ".tsv";
@@ -191,7 +192,9 @@ void OutputNorms(const cGH *restrict cctkGH) {
     if (is_root) {
       std::ostringstream buf;
       std::string groupname = CCTK_FullGroupName(gi);
-      groupname = std::regex_replace(groupname, std::regex("::"), "-");
+      for (std::size_t pos = 0;
+           (pos = groupname.find("::", pos)) != std::string::npos; pos += 1)
+        groupname.replace(pos, 2, "-");
       for (auto &ch : groupname)
         ch = std::tolower(ch);
       buf << out_dir << "/norms/" << groupname << ".tsv";
