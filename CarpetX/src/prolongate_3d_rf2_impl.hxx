@@ -1992,27 +1992,14 @@ void prolongate_3d_rf2<
                 amrex::Vector<amrex::BCRec> const &bcr, const int actual_comp,
                 const int actual_state, const amrex::RunOn gpu_or_cpu) {
   DECLARE_CCTK_PARAMETERS;
-  // Without ENO shift coupling or linear fallback, per-group and per-var are
-  // mathematically identical; skip instantiating interp_per_group in that case.
-  constexpr bool per_group_differs =
-      (INTPI == ENO && ORDERI > 0) || (INTPJ == ENO && ORDERJ > 0) ||
-      (INTPK == ENO && ORDERK > 0) ||
-      (FB != FB_NONE &&
-       !((INTPI != CONS || ORDERI <= 1) && (INTPJ != CONS || ORDERJ <= 1) &&
-         (INTPK != CONS || ORDERK <= 1)));
-  if constexpr (per_group_differs) {
-    if (prolongate_per_group) {
-      interp_per_group(crse_box, crse_comp, fine_box, fine_comp, ncomps,
-                       fine_region, ratio, crse_geom, fine_geom, bcr,
-                       actual_comp, actual_state, gpu_or_cpu);
-      return;
-    }
-  } else if (prolongate_per_group) {
-    assert(ncomps <= 16);
-  }
-  interp_per_var(crse_box, crse_comp, fine_box, fine_comp, ncomps,
-                 fine_region, ratio, crse_geom, fine_geom, bcr, actual_comp,
-                 actual_state, gpu_or_cpu);
+  if (prolongate_per_group)
+    interp_per_group(crse_box, crse_comp, fine_box, fine_comp, ncomps,
+                     fine_region, ratio, crse_geom, fine_geom, bcr,
+                     actual_comp, actual_state, gpu_or_cpu);
+  else
+    interp_per_var(crse_box, crse_comp, fine_box, fine_comp, ncomps,
+                   fine_region, ratio, crse_geom, fine_geom, bcr, actual_comp,
+                   actual_state, gpu_or_cpu);
 }
 
 template <centering_t CENTI, centering_t CENTJ, centering_t CENTK,
