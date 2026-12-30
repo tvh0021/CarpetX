@@ -82,6 +82,14 @@ BoundaryCondition::BoundaryCondition(
   }
 }
 
+namespace {
+template <typename F>
+CCTK_ATTRIBUTE_NOINLINE void run_parallel_for(const amrex::Box &box,
+                                              const F &f) {
+  amrex::ParallelFor(box, f);
+}
+} // namespace
+
 template <bool HAS_ROBIN, bool HAS_LINEXTRAP, bool HAS_REFLECTION>
 void BoundaryCondition::apply_non_dirichlet(
     const amrex::Box &box, const Arith::vect<int, dim> &inormal,
@@ -92,7 +100,7 @@ void BoundaryCondition::apply_non_dirichlet(
     const Arith::vect<CCTK_REAL, 20> &robin_values,
     const Arith::vect<CCTK_REAL, 20> &reflection_parities) const {
   CCTK_REAL *const destptr1 = destptr;
-  amrex::ParallelFor(
+  run_parallel_for(
       box, [
 #ifdef CCTK_DEBUG
                dmin = dmin, dmax = dmax,
