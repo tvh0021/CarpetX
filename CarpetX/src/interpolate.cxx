@@ -30,10 +30,8 @@ using Arith::pown;
 namespace {
 
 // Interpolate a grid function at one point, dimensionally recursive
-template <typename T, int order, int centering> struct interpolator {
-  static constexpr vect<bool, dim> indextype{(centering & 0b100) != 0,
-                                             (centering & 0b010) != 0,
-                                             (centering & 0b001) != 0};
+template <typename T, int order> struct interpolator {
+  const vect<bool, dim> indextype;
 
   const GridDescBase &grid;
 #ifdef CCTK_DEBUG
@@ -49,11 +47,12 @@ template <typename T, int order, int centering> struct interpolator {
   // Allow outer boundaries as interpolation sources
   const vect<vect<bool, dim>, 2> allowed_boundaries;
 
-  interpolator(const GridDescBase &grid, CCTK_ATTRIBUTE_UNUSED const int gi,
-               const int vi, const int patch, const int level,
+  interpolator(const vect<bool, dim> &indextype, const GridDescBase &grid,
+               CCTK_ATTRIBUTE_UNUSED const int gi, const int vi,
+               const int patch, const int level,
                const amrex::Array4<const T> &vars, const vect<int, dim> &derivs,
                const vect<vect<bool, dim>, 2> &allowed_boundaries)
-      : grid(grid),
+      : indextype(indextype), grid(grid),
 #ifdef CCTK_DEBUG
         gi(gi),
 #endif
@@ -116,8 +115,7 @@ template <typename T, int order, int centering> struct interpolator {
     //     assert(fabs(x) <= T(0.5) + eps());
     // #endif
 
-    switch (order) {
-    case 0: {
+    if constexpr (order == 0) {
       const T y0 = interpolate<dir - 1>(i, di);
       switch (derivs[dir]) {
       case 0:
@@ -127,8 +125,7 @@ template <typename T, int order, int centering> struct interpolator {
       case 2:
         return 0;
       }
-    }
-    case 1: {
+    } else if constexpr (order == 1) {
       const T y0 = interpolate<dir - 1>(i, di);
       const T y1 = interpolate<dir - 1>(i + DI, di);
       switch (derivs[dir]) {
@@ -139,8 +136,7 @@ template <typename T, int order, int centering> struct interpolator {
       case 2:
         return 0;
       }
-    }
-    case 2: {
+    } else if constexpr (order == 2) {
       const T y0 = interpolate<dir - 1>(i, di);
       const T y1 = interpolate<dir - 1>(i + DI, di);
       const T y2 = interpolate<dir - 1>(i + 2 * DI, di);
@@ -155,8 +151,7 @@ template <typename T, int order, int centering> struct interpolator {
       case 2:
         return (y0 - 2 * y1 + y2) / pown(grid.dx[dir], 2);
       }
-    }
-    case 3: {
+    } else if constexpr (order == 3) {
       const T y0 = interpolate<dir - 1>(i, di);
       const T y1 = interpolate<dir - 1>(i + DI, di);
       const T y2 = interpolate<dir - 1>(i + 2 * DI, di);
@@ -186,8 +181,7 @@ template <typename T, int order, int centering> struct interpolator {
                 (-1 / T(2) - 3 * x) * y2 + (1 / T(2) + x) * y3) /
                pown(grid.dx[dir], 2);
       }
-    }
-    case 4: {
+    } else if constexpr (order == 4) {
       const T y0 = interpolate<dir - 1>(i, di);
       const T y1 = interpolate<dir - 1>(i + DI, di);
       const T y2 = interpolate<dir - 1>(i + 2 * DI, di);
@@ -232,9 +226,7 @@ template <typename T, int order, int centering> struct interpolator {
                pown(grid.dx[dir], 2);
       }
     }
-    default:
-      assert(0);
-    } // switch order
+    assert(0);
   }
 
   template <typename Particles>
@@ -750,108 +742,56 @@ void CarpetX::InterpolationSetup::Interpolate(
           auto &varresult = varresults.at(v);
           varresult.resize(np);
 
-          switch (centering) {
-          case 0b000: {
-            // Vertex centering
-
-            switch (interpolation_order) {
-            case 0: {
-              const interpolator<CCTK_REAL, 0, 0b000> interp{
-                  grid,  gi,   vi,     patch,
-                  level, vars, derivs, patch_allowed_boundaries};
-              interp.interpolate3d(particles, varresult);
-              break;
-            }
-            case 1: {
-              const interpolator<CCTK_REAL, 1, 0b000> interp{
-                  grid,  gi,   vi,     patch,
-                  level, vars, derivs, patch_allowed_boundaries};
-              interp.interpolate3d(particles, varresult);
-              break;
-            }
-            case 2: {
-              const interpolator<CCTK_REAL, 2, 0b000> interp{
-                  grid,  gi,   vi,     patch,
-                  level, vars, derivs, patch_allowed_boundaries};
-              interp.interpolate3d(particles, varresult);
-              break;
-            }
-            case 3: {
-              const interpolator<CCTK_REAL, 3, 0b000> interp{
-                  grid,  gi,   vi,     patch,
-                  level, vars, derivs, patch_allowed_boundaries};
-              interp.interpolate3d(particles, varresult);
-              break;
-            }
-            case 4: {
-              const interpolator<CCTK_REAL, 4, 0b000> interp{
-                  grid,  gi,   vi,     patch,
-                  level, vars, derivs, patch_allowed_boundaries};
-              interp.interpolate3d(particles, varresult);
-              break;
-            }
-            default:
-              CCTK_VERROR("Interpolation order %d for centering [%d,%d,%d] not "
-                          "yet supported",
-                          int(interpolation_order), groupdata.indextype[0],
-                          groupdata.indextype[1], groupdata.indextype[2]);
-            } // switch interpolation_order
-            break;
-          } // case 0b000
-
-          case 0b111: {
-            // Cell centering
-
-            switch (interpolation_order) {
-            case 0: {
-              const interpolator<CCTK_REAL, 0, 0b111> interp{
-                  grid,  gi,   vi,     patch,
-                  level, vars, derivs, patch_allowed_boundaries};
-              interp.interpolate3d(particles, varresult);
-              break;
-            }
-            case 1: {
-              const interpolator<CCTK_REAL, 1, 0b111> interp{
-                  grid,  gi,   vi,     patch,
-                  level, vars, derivs, patch_allowed_boundaries};
-              interp.interpolate3d(particles, varresult);
-              break;
-            }
-            case 2: {
-              const interpolator<CCTK_REAL, 2, 0b111> interp{
-                  grid,  gi,   vi,     patch,
-                  level, vars, derivs, patch_allowed_boundaries};
-              interp.interpolate3d(particles, varresult);
-              break;
-            }
-            case 3: {
-              const interpolator<CCTK_REAL, 3, 0b111> interp{
-                  grid,  gi,   vi,     patch,
-                  level, vars, derivs, patch_allowed_boundaries};
-              interp.interpolate3d(particles, varresult);
-              break;
-            }
-            case 4: {
-              const interpolator<CCTK_REAL, 4, 0b111> interp{
-                  grid,  gi,   vi,     patch,
-                  level, vars, derivs, patch_allowed_boundaries};
-              interp.interpolate3d(particles, varresult);
-              break;
-            }
-            default:
-              CCTK_VERROR("Interpolation order %d for centering [%d,%d,%d] not "
-                          "yet supported",
-                          int(interpolation_order), groupdata.indextype[0],
-                          groupdata.indextype[1], groupdata.indextype[2]);
-            } // switch interpolation_order
-            break;
-          } // case 0b111
-
-          default:
+          if (centering != 0b000 && centering != 0b111)
             CCTK_VERROR("Centering [%d,%d,%d] not yet supported",
                         groupdata.indextype[0], groupdata.indextype[1],
                         groupdata.indextype[2]);
-          } // switch centering
+
+          const vect<bool, dim> indextype{(centering & 0b100) != 0,
+                                          (centering & 0b010) != 0,
+                                          (centering & 0b001) != 0};
+          switch (interpolation_order) {
+          case 0: {
+            const interpolator<CCTK_REAL, 0> interp{
+                indextype, grid, gi, vi, patch, level, vars, derivs,
+                patch_allowed_boundaries};
+            interp.interpolate3d(particles, varresult);
+            break;
+          }
+          case 1: {
+            const interpolator<CCTK_REAL, 1> interp{
+                indextype, grid, gi, vi, patch, level, vars, derivs,
+                patch_allowed_boundaries};
+            interp.interpolate3d(particles, varresult);
+            break;
+          }
+          case 2: {
+            const interpolator<CCTK_REAL, 2> interp{
+                indextype, grid, gi, vi, patch, level, vars, derivs,
+                patch_allowed_boundaries};
+            interp.interpolate3d(particles, varresult);
+            break;
+          }
+          case 3: {
+            const interpolator<CCTK_REAL, 3> interp{
+                indextype, grid, gi, vi, patch, level, vars, derivs,
+                patch_allowed_boundaries};
+            interp.interpolate3d(particles, varresult);
+            break;
+          }
+          case 4: {
+            const interpolator<CCTK_REAL, 4> interp{
+                indextype, grid, gi, vi, patch, level, vars, derivs,
+                patch_allowed_boundaries};
+            interp.interpolate3d(particles, varresult);
+            break;
+          }
+          default:
+            CCTK_VERROR("Interpolation order %d for centering [%d,%d,%d] not "
+                        "yet supported",
+                        int(interpolation_order), groupdata.indextype[0],
+                        groupdata.indextype[1], groupdata.indextype[2]);
+          } // switch interpolation_order
 
         } // for var
 

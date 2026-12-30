@@ -1,8 +1,6 @@
 #ifndef CARPETX_CARPETX_PROLONGATE_3D_RF2_HXX
 #define CARPETX_CARPETX_PROLONGATE_3D_RF2_HXX
 
-#include "driver.hxx"
-
 #include <AMReX_Interpolater.H>
 
 #include <array>
@@ -61,13 +59,13 @@ class prolongate_3d_rf2 final : public amrex::Interpolater {
   // Fallback must be one of the possible choices
   static_assert(FB == FB_NONE || FB == FB_LINEAR);
 
-  static constexpr std::array<centering_t, dim> indextype() {
+  static constexpr std::array<centering_t, AMREX_SPACEDIM> indextype() {
     return {CENTI, CENTJ, CENTK};
   }
-  static constexpr std::array<interpolation_t, dim> interpolation() {
+  static constexpr std::array<interpolation_t, AMREX_SPACEDIM> interpolation() {
     return {INTPI, INTPJ, INTPK};
   }
-  static constexpr std::array<int, dim> order() {
+  static constexpr std::array<int, AMREX_SPACEDIM> order() {
     return {ORDERI, ORDERJ, ORDERK};
   }
   static constexpr fallback_t fallback() { return FB; }

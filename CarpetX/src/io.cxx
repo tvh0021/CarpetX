@@ -26,7 +26,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <regex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -368,7 +367,9 @@ void OutputPlotfile(const cGH *restrict cctkGH) {
       const int tl = 0;
 
       std::string groupname = CCTK_FullGroupName(gi);
-      groupname = regex_replace(groupname, std::regex("::"), "-");
+      for (std::size_t pos = 0;
+           (pos = groupname.find("::", pos)) != std::string::npos; pos += 1)
+        groupname.replace(pos, 2, "-");
       for (auto &c : groupname)
         c = tolower(c);
 

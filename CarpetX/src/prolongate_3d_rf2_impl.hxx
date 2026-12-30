@@ -10,7 +10,15 @@
 #include <cctk.h>
 #include <cctk_Parameters.h>
 
+#include <AMReX_FArrayBox.H>
 #include <AMReX_Gpu.H>
+
+#ifndef CCTK_DEVICE
+#define CCTK_DEVICE AMREX_GPU_DEVICE
+#endif
+#ifndef CCTK_HOST
+#define CCTK_HOST AMREX_GPU_HOST
+#endif
 
 #if defined _OPENMP
 #include <omp.h>
@@ -25,17 +33,70 @@ static inline int omp_get_thread_num() { return 0; }
 #include <array>
 #include <cassert>
 #include <cstddef>
+#include <mutex>
 #include <type_traits>
 #include <vector>
 
 namespace CarpetX {
 
+amrex::Box prolongate_coarse_box(
+    const amrex::Box &fine, const amrex::IntVect &ratio,
+    const Arith::vect<int, AMREX_SPACEDIM> &required_ghosts);
+
+Timer &prolongate_get_timer(std::once_flag &have_timers,
+                            std::vector<Timer> &timers, centering_t ci,
+                            centering_t cj, centering_t ck,
+                            interpolation_t ii, interpolation_t ij,
+                            interpolation_t ik, int oi, int oj, int ok,
+                            fallback_t fb);
+
+void prolongate_run_tests_1d();
+
+extern amrex::Interpolater *const prolongate_cons_3d_rf2_c111_o0_ptr;
+extern amrex::Interpolater *const prolongate_cons_3d_rf2_c111_o1_ptr;
+extern amrex::Interpolater *const prolongate_ddf_3d_rf2_c001_o1_ptr;
+extern amrex::Interpolater *const prolongate_ddf_3d_rf2_c010_o1_ptr;
+extern amrex::Interpolater *const prolongate_ddf_3d_rf2_c011_o1_ptr;
+extern amrex::Interpolater *const prolongate_ddf_3d_rf2_c100_o1_ptr;
+extern amrex::Interpolater *const prolongate_ddf_3d_rf2_c101_o1_ptr;
+extern amrex::Interpolater *const prolongate_ddf_3d_rf2_c110_o1_ptr;
+extern amrex::Interpolater *const prolongate_natural_3d_rf2_c001_o1_ptr;
+extern amrex::Interpolater *const prolongate_natural_3d_rf2_c001_o3_ptr;
+extern amrex::Interpolater *const prolongate_natural_3d_rf2_c010_o1_ptr;
+extern amrex::Interpolater *const prolongate_natural_3d_rf2_c010_o3_ptr;
+extern amrex::Interpolater *const prolongate_natural_3d_rf2_c011_o1_ptr;
+extern amrex::Interpolater *const prolongate_natural_3d_rf2_c011_o3_ptr;
+extern amrex::Interpolater *const prolongate_natural_3d_rf2_c100_o1_ptr;
+extern amrex::Interpolater *const prolongate_natural_3d_rf2_c100_o3_ptr;
+extern amrex::Interpolater *const prolongate_natural_3d_rf2_c101_o1_ptr;
+extern amrex::Interpolater *const prolongate_natural_3d_rf2_c101_o3_ptr;
+extern amrex::Interpolater *const prolongate_natural_3d_rf2_c110_o1_ptr;
+extern amrex::Interpolater *const prolongate_natural_3d_rf2_c110_o3_ptr;
+extern amrex::Interpolater *const prolongate_natural_3d_rf2_c111_o1_ptr;
+extern amrex::Interpolater *const prolongate_natural_3d_rf2_c111_o3_ptr;
+extern amrex::Interpolater *const prolongate_natural_3d_rf2_c111_o5_ptr;
+extern amrex::Interpolater *const prolongate_natural_3d_rf2_c111_o7_ptr;
+extern amrex::Interpolater *const prolongate_poly_3d_rf2_c000_o1_ptr;
+extern amrex::Interpolater *const prolongate_poly_3d_rf2_c000_o3_ptr;
+extern amrex::Interpolater *const prolongate_poly_3d_rf2_c000_o5_ptr;
+extern amrex::Interpolater *const prolongate_poly_3d_rf2_c000_o7_ptr;
+extern amrex::Interpolater *const prolongate_poly_cons3lfb_3d_rf2_c001_o5_ptr;
+extern amrex::Interpolater *const prolongate_poly_cons3lfb_3d_rf2_c010_o5_ptr;
+extern amrex::Interpolater *const prolongate_poly_cons3lfb_3d_rf2_c011_o5_ptr;
+extern amrex::Interpolater *const prolongate_poly_cons3lfb_3d_rf2_c100_o5_ptr;
+extern amrex::Interpolater *const prolongate_poly_cons3lfb_3d_rf2_c101_o5_ptr;
+extern amrex::Interpolater *const prolongate_poly_cons3lfb_3d_rf2_c110_o5_ptr;
+
 namespace {
+using Arith::any;
+using Arith::vect;
+constexpr int pdim = AMREX_SPACEDIM;
+
 // TODO: Move this function to loop.hxx
 template <typename F>
 CCTK_ATTRIBUTE_NOINLINE __attribute__((__flatten__, __hot__)) void
-loop_region(const F &f, const Arith::vect<int, dim> &imin,
-            const Arith::vect<int, dim> &imax) {
+loop_region(const F &f, const Arith::vect<int, pdim> &imin,
+            const Arith::vect<int, pdim> &imax) {
   assert(!any(imax <= imin));
   if (any(imax <= imin))
     return;
@@ -45,7 +106,7 @@ loop_region(const F &f, const Arith::vect<int, dim> &imin,
   amrex::ParallelFor(
       box, [=] CCTK_DEVICE(const int i, const int j, const int k)
                __attribute__((__always_inline__, __flatten__)) {
-                 const Arith::vect<int, dim> p{i, j, k};
+                 const Arith::vect<int, pdim> p{i, j, k};
                  f(p);
                });
 }
@@ -425,6 +486,30 @@ template <int ORDER> struct interp1d<VC, POLY, ORDER> {
       return crse(0);
 
     constexpr int N = ORDER + 1;
+    // For high orders, a single crse() call site in the off==1 branch with a
+    // compile-time trip count avoids exponential inlining while keeping vals[]
+    // in registers on both CPU and GPU.
+    if constexpr (ORDER >= 7) {
+      const int i0 = N / 2 - off;
+      T vals[N];
+      for (int i = 0; i < N; ++i)
+        vals[i] = crse(i - i0);
+      constexpr std::array<T, N> cs = coeffs1d<VC, POLY, ORDER, T>::coeffs;
+      T y = 0;
+      for (int i = 0; i < N / 2; ++i) {
+        const int i1 = ORDER - i;
+#ifdef CCTK_DEBUG
+        assert(cs[i1] == cs[i]);
+#endif
+        y += cs[i] * (vals[i] + vals[i1]);
+      }
+#ifdef CCTK_DEBUG
+      using std::isfinite;
+      assert(isfinite(y));
+#endif
+      return y;
+    }
+
     constexpr std::array<T, N> cs = coeffs1d<VC, POLY, ORDER, T>::coeffs;
     const int i0 = N / 2 - off;
 
@@ -548,6 +633,27 @@ template <int ORDER> struct interp1d<VC, HERMITE, ORDER> {
       return crse(0);
 
     constexpr int N = ORDER + 1;
+    if constexpr (ORDER >= 7) {
+      const int i0 = N / 2 - off;
+      T vals[N];
+      for (int i = 0; i < N; ++i)
+        vals[i] = crse(i - i0);
+      constexpr std::array<T, N> cs = coeffs1d<VC, HERMITE, ORDER, T>::coeffs;
+      T y = 0;
+      for (int i = 0; i < N / 2; ++i) {
+        const int i1 = N - 1 - i;
+#ifdef CCTK_DEBUG
+        assert(cs[i1] == cs[i]);
+#endif
+        y += cs[i] * (vals[i] + vals[i1]);
+      }
+#ifdef CCTK_DEBUG
+      using std::isfinite;
+      assert(isfinite(y));
+#endif
+      return y;
+    }
+
     constexpr std::array<T, N> cs = coeffs1d<VC, HERMITE, ORDER, T>::coeffs;
     const int i0 = N / 2 - off;
 #ifndef __CUDACC__
@@ -627,9 +733,6 @@ template <int ORDER> struct interp1d<VC, CONS, ORDER> {
       constexpr int i0 = (ORDER + 1) / 2 - 1;
       constexpr std::array<T, (ORDER + 1) / 2 * 2> cs =
           coeffs1d<VC, CONS, ORDER, T>::coeffs1;
-      // The ROCM 6.2 compiler can't handle `cs[i]`, so we avoid it via
-      // pointers: for (int i = 0; i < (ORDER + 1) / 2 * 2; ++i)
-      //   y += cs[i] * crse(i - i0);
       const T *restrict const csptr = cs.data();
       for (int i = 0; i < (ORDER + 1) / 2 * 2; ++i)
         y += csptr[i] * crse(i - i0);
@@ -676,7 +779,29 @@ template <int ORDER> struct interp1d<CC, CONS, ORDER> {
 #endif
 
     T y;
-    if (ORDER % 2 == 0) {
+    if constexpr (ORDER % 2 == 0 && ORDER >= 4) {
+      T vals[N];
+      for (int i = 0; i < N; ++i)
+        vals[i] = crse(i - i0);
+      y = cs[ORDER / 2] * vals[ORDER / 2];
+      if (off == 0) {
+        for (int i = 0; i < ORDER / 2; ++i) {
+          const int i1 = ORDER - i;
+#ifdef CCTK_DEBUG
+          assert(cs[i1] == -cs[i]);
+#endif
+          y += cs[i] * (vals[i] - vals[i1]);
+        }
+      } else {
+        for (int i = 0; i < ORDER / 2; ++i) {
+          const int i1 = ORDER - i;
+#ifdef CCTK_DEBUG
+          assert(cs[i1] == -cs[i]);
+#endif
+          y += cs[i] * (vals[i1] - vals[i]);
+        }
+      }
+    } else if constexpr (ORDER % 2 == 0) {
       if (off == 0) {
         y = cs[ORDER / 2] * crse(ORDER / 2 - i0);
         // Make use of symmetry in coefficients
@@ -709,12 +834,10 @@ template <int ORDER> struct interp1d<CC, CONS, ORDER> {
       } else {
         y = 0;
         for (int i = 0; i < N; ++i) {
-          // TODO y += cs[(N - 1) - i] * crse(i - (i0 - 1));
           static_assert((+((ORDER + 1) / 2)) - (-(ORDER / 2)) + 1 == N);
           assert((ORDER + 1) / 2 - i >= -(ORDER / 2));
           assert((ORDER + 1) / 2 - i <= +((ORDER + 1) / 2));
           y += cs[i] * crse((ORDER + 1) / 2 - i);
-          // TODO y += cs[(N - 1) - i] * crse(i + i0 + 1);
         }
       }
     }
@@ -885,304 +1008,7 @@ template <> struct interp1d<CC, MINMOD, 1> {
   }
 };
 
-// Test 1d interpolators
-
-template <centering_t CENT, interpolation_t INTP, int ORDER, typename T>
-struct test_interp1d;
-
-template <centering_t CENT, int ORDER, typename T>
-struct test_interp1d<CENT, POLY, ORDER, T> {
-  test_interp1d() {
-    constexpr interp1d<CENT, POLY, ORDER> stencil1d;
-    constexpr int nghosts = stencil1d.required_ghosts;
-    static_assert(nghosts >= 0);
-    constexpr int n = 1 + 2 * (nghosts + 1);
-    constexpr int i0 = n / 2;
-    std::array<T, n> ysarr;
-    T *restrict const ys = &ysarr[i0];
-
-    for (int order = 0; order <= ORDER; ++order) {
-      auto f = [&](T x) __attribute__((__always_inline__, __flatten__)) {
-        return pown(x, order);
-      };
-      for (int off = 0; off < 2; ++off) {
-        const T rmin = stencil1d.stencil_radius(0, off)[0];
-        const T rmax = stencil1d.stencil_radius(0, off)[1];
-        assert(rmin <= 0 && rmin >= -nghosts);
-        assert(rmax >= 0 && rmax <= +nghosts);
-        for (int i = -(nghosts + 1); i <= +(nghosts + 1); ++i) {
-          if (i < rmin || i > rmax) {
-            ys[i] = 0 / T(0);
-          } else {
-            T x = i + int(CENT) / T(2);
-            T y = f(x);
-            ys[i] = y;
-          }
-        }
-
-        T x = int(CENT) / T(4) + off / T(2);
-        T y = f(x);
-        T y1 = stencil1d(
-            [&](int i) __attribute__((__always_inline__, __flatten__)) {
-              assert(i >= rmin);
-              assert(i <= rmax);
-              return ys[i];
-            },
-            0, off);
-        // We carefully choose the test problem so that round-off
-        // cannot be a problem here
-        using std::isfinite;
-        assert(isfinite(y1));
-        assert(y1 == y);
-      }
-    }
-  }
-};
-
-template <int ORDER, typename T> struct test_interp1d<VC, HERMITE, ORDER, T> {
-  test_interp1d() {
-    constexpr interp1d<VC, HERMITE, ORDER> stencil1d;
-    constexpr int nghosts = stencil1d.required_ghosts;
-    static_assert(nghosts >= 0);
-    constexpr int n = 1 + 2 * nghosts;
-    constexpr int i0 = n / 2;
-    std::array<T, n + 2> ys;
-
-    for (int order = 0; order <= ORDER - 2; ++order) {
-      auto f = [&](T x) __attribute__((__always_inline__, __flatten__)) {
-        return pown(x, order);
-      };
-      for (int off = 0; off < 2; ++off) {
-        const auto [rmin, rmax] = stencil1d.stencil_radius(0, off);
-        assert(rmin >= -nghosts && rmax <= +nghosts);
-        for (int i = -1; i < n + 1; ++i) {
-          if (i - i0 < rmin || i - i0 > rmax) {
-            ys[i + 1] = 0 / T(0);
-          } else {
-            T x = (i - i0) + int(VC) / T(2);
-            T y = f(x);
-            ys[i + 1] = y;
-          }
-        }
-
-        T x = int(VC) / T(4) + off / T(2);
-        T y = f(x);
-        T y1 = stencil1d(
-            [&](int i) __attribute__((__always_inline__, __flatten__)) {
-              return ys[i0 + 1 + i];
-            },
-            0, off);
-        // We carefully choose the test problem so that round-off
-        // cannot be a problem here
-        using std::isfinite;
-        assert(isfinite(y1));
-        // assert(y1 == y);
-        const T eps = std::numeric_limits<T>::epsilon();
-        const T scale = std::max(std::abs(y), T(1.0));
-        assert(std::abs(y1 - y) <= 100 * eps * scale);
-      }
-    }
-  }
-};
-
-template <int ORDER, typename T> struct test_interp1d<CC, CONS, ORDER, T> {
-  test_interp1d() {
-    constexpr interp1d<CC, CONS, ORDER> stencil1d;
-    constexpr int nghosts = stencil1d.required_ghosts;
-    static_assert(nghosts >= 0);
-    constexpr int n = 1 + 2 * (nghosts + 1);
-    constexpr int i0 = n / 2;
-    std::array<T, n> xsarr, ysarr;
-    T *restrict const xs = &xsarr[i0];
-    T *restrict const ys = &ysarr[i0];
-
-    for (int order = 0; order <= ORDER; ++order) {
-      // Function f, a polynomial
-      // const auto f{[&](T x) __attribute__((__always_inline__, __flatten__)) {
-      // return (order + 1) * pown(x, order); }}; Integral of f (antiderivative)
-      const auto fint = [&](T x)
-          __attribute__((__always_inline__, __flatten__)) {
-        return pown(x, order + 1);
-      };
-      std::array<T, 2> x1;
-      std::array<T, 2> y1;
-      for (int off = 0; off < 2; ++off) {
-        const T rmin = stencil1d.stencil_radius(0, off)[0];
-        const T rmax = stencil1d.stencil_radius(0, off)[1];
-        assert(rmin <= 0 && rmin >= -nghosts);
-        assert(rmax >= 0 && rmax <= +nghosts);
-        for (int i = -(nghosts + 1); i <= +(nghosts + 1); ++i) {
-          if (i < rmin || i > rmax) {
-            xs[i] = 0 / T(0);
-            ys[i] = 0 / T(0);
-          } else {
-            T x = i + int(CC) / T(2);
-            // T y = f(x);
-            const T dx = 1;
-            const T xlo = x - dx / 2;
-            const T xhi = x + dx / 2;
-            const T y = fint(xhi) - fint(xlo); // average of f over cell
-            xs[i] = x;
-            ys[i] = y;
-          }
-        }
-
-        x1[off] = int(CC) / T(4) + off / T(2);
-        y1[off] = stencil1d(
-            [&](const int i) __attribute__((__always_inline__, __flatten__)) {
-              assert(i >= rmin);
-              assert(i <= rmax);
-              return ys[i];
-            },
-            0, off);
-        using std::isfinite;
-        assert(isfinite(y1[off]));
-      } // for off
-      // Ensure conservation
-      assert(y1[0] / 2 + y1[1] / 2 == ys[0]);
-      const T dx = x1[1] - x1[0];
-      const T xlo = x1[0] - dx / 2;
-      const T xhi = x1[1] + dx / 2;
-      const T yint = fint(xhi) - fint(xlo);
-      assert(y1[0] * dx + y1[1] * dx == yint);
-    }
-  } // namespace CarpetX
-};
-
-template <int ORDER, typename T> struct test_interp1d<VC, CONS, ORDER, T> {
-  test_interp1d() {
-    constexpr interp1d<VC, CONS, ORDER> stencil1d;
-    constexpr int nghosts = stencil1d.required_ghosts;
-    static_assert(nghosts >= 0);
-
-    // Don't test this, the case (VC,CONS) should not be used
-  }
-};
-
-template <int ORDER, typename T> struct test_interp1d<CC, ENO, ORDER, T> {
-  test_interp1d() {
-    constexpr interp1d<CC, ENO, ORDER> stencil1d;
-    constexpr int nghosts = stencil1d.required_ghosts;
-    static_assert(nghosts >= 0);
-    constexpr int n = 1 + 2 * nghosts;
-    constexpr int i0 = n / 2;
-    std::array<T, n + 2> xs, ys;
-
-    static_assert(ORDER % 2 == 0);
-    for (int shift = -ORDER / 2; shift <= +ORDER / 2; ++shift) {
-      for (int order = 0; order <= ORDER; ++order) {
-        // Function f, a polynomial
-        // const auto f{[&](T x) __attribute__((__always_inline__, __flatten__))
-        // { return (order + 1) * pown(x, order); }}; Integral of f
-        // (antiderivative)
-        const auto fint = [&](T x)
-            __attribute__((__always_inline__, __flatten__)) {
-          return pown(x, order + 1);
-        };
-        std::array<T, 2> x1;
-        std::array<T, 2> y1;
-        for (int off = 0; off < 2; ++off) {
-          const T rmin = stencil1d.stencil_radius(0, off)[0];
-          const T rmax = stencil1d.stencil_radius(0, off)[1];
-          assert(rmin >= -nghosts && rmax <= +nghosts);
-          assert(rmin == -(ORDER / 2) && rmax == +(ORDER / 2));
-          for (int i = -1; i < n + 1; ++i) {
-            if (i - i0 < rmin || i - i0 > rmax) {
-              xs[i + 1] = 0 / T(0);
-              ys[i + 1] = 0 / T(0);
-            } else {
-              T x = (i - i0) + int(CC) / T(2);
-              // T y = f(x);
-              const T dx = 1;
-              const T xlo = x - dx / 2;
-              const T xhi = x + dx / 2;
-              const T y = fint(xhi) - fint(xlo); // average of f over cell
-              xs[i + 1] = x;
-              ys[i + 1] = y;
-            }
-          }
-
-          x1[off] = int(CC) / T(4) + off / T(2);
-          y1[off] = stencil1d(
-              [&](int i) __attribute__((__always_inline__, __flatten__)) {
-                return ys[i0 + 1 + i];
-              },
-              0, off);
-          using std::isfinite;
-          assert(isfinite(y1[off]));
-        } // for off
-        // Ensure conservation
-        assert(y1[0] / 2 + y1[1] / 2 == ys[i0 + 1]);
-        const T dx = x1[1] - x1[0];
-        const T xlo = x1[0] - dx / 2;
-        const T xhi = x1[1] + dx / 2;
-        const T yint = fint(xhi) - fint(xlo);
-        assert(y1[0] * dx + y1[1] * dx == yint);
-      }
-    }
-  } // namespace CarpetX
-};
-
-template <typename T> struct test_interp1d<CC, MINMOD, 1, T> {
-  test_interp1d() {
-    constexpr interp1d<CC, MINMOD, 1> stencil1d;
-    constexpr int nghosts = stencil1d.required_ghosts;
-    static_assert(nghosts == 1);
-    constexpr int n = 1 + 2 * nghosts;
-    constexpr int i0 = n / 2;
-    std::array<T, n + 2> xs, ys;
-
-    for (int order = 0; order <= 1; ++order) {
-      // Function f, a polynomial
-      // const auto f{[&](T x) __attribute__((__always_inline__, __flatten__))
-      // { return (order + 1) * pown(x, order); }}; Integral of f
-      // (antiderivative)
-      const auto fint = [&](T x)
-          __attribute__((__always_inline__, __flatten__)) {
-        return pown(x, order + 1);
-      };
-      std::array<T, 2> x1;
-      std::array<T, 2> y1;
-      for (int off = 0; off < 2; ++off) {
-        const T rmin = stencil1d.stencil_radius(0, off)[0];
-        const T rmax = stencil1d.stencil_radius(0, off)[1];
-        assert(rmin >= -nghosts && rmax <= +nghosts);
-        assert(rmin == -1 && rmax == +1);
-        for (int i = -1; i < n + 1; ++i) {
-          if (i - i0 < rmin || i - i0 > rmax) {
-            xs[i + 1] = 0 / T(0);
-            ys[i + 1] = 0 / T(0);
-          } else {
-            T x = (i - i0) + int(CC) / T(2);
-            // T y = f(x);
-            const T dx = 1;
-            const T xlo = x - dx / 2;
-            const T xhi = x + dx / 2;
-            const T y = fint(xhi) - fint(xlo); // average of f over cell
-            xs[i + 1] = x;
-            ys[i + 1] = y;
-          }
-        }
-
-        x1[off] = int(CC) / T(4) + off / T(2);
-        y1[off] = stencil1d(
-            [&](int i) __attribute__((__always_inline__, __flatten__)) {
-              return ys[i0 + 1 + i];
-            },
-            0, off);
-        using std::isfinite;
-        assert(isfinite(y1[off]));
-      } // for off
-      // Ensure conservation
-      assert(y1[0] / 2 + y1[1] / 2 == ys[i0 + 1]);
-      const T dx = x1[1] - x1[0];
-      const T xlo = x1[0] - dx / 2;
-      const T xhi = x1[1] + dx / 2;
-      const T yint = fint(xhi) - fint(xlo);
-      assert(y1[0] * dx + y1[1] * dx == yint);
-    }
-  }
-};
+// 1D self-tests are compiled once in prolongate_3d_rf2.cxx (prolongate_run_tests_1d).
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -1251,17 +1077,12 @@ amrex::Box
 prolongate_3d_rf2<CENTI, CENTJ, CENTK, INTPI, INTPJ, INTPK, ORDERI, ORDERJ,
                   ORDERK, FB>::CoarseBox(const amrex::Box &fine,
                                          const amrex::IntVect &ratio) {
-  constexpr vect<int, dim> required_ghosts = {
+  constexpr vect<int, pdim> required_ghosts = {
       interp1d<CENTI, INTPI, ORDERI>::required_ghosts,
       interp1d<CENTJ, INTPJ, ORDERJ>::required_ghosts,
       interp1d<CENTK, INTPK, ORDERK>::required_ghosts,
   };
-  for (int d = 0; d < dim; ++d)
-    assert(ratio.getVect()[d] == 2);
-  amrex::Box crse = amrex::coarsen(fine, 2);
-  for (int d = 0; d < dim; ++d)
-    crse.grow(d, required_ghosts[d]);
-  return crse;
+  return prolongate_coarse_box(fine, ratio, required_ghosts);
 }
 
 template <centering_t CENTI, centering_t CENTJ, centering_t CENTK,
@@ -1283,25 +1104,12 @@ void prolongate_3d_rf2<
   static std::once_flag have_timers;
   static std::vector<Timer> timers;
 
-  const int thread_num = omp_get_thread_num();
-
-  call_once(have_timers, [&]() {
-    const int num_threads = omp_get_num_threads();
-    timers.reserve(num_threads);
-    for (int i = 0; i < num_threads; ++i) {
-      std::ostringstream buf;
-      buf << "prolongate_3d_rf2<[" << CENTI << "," << CENTJ << "," << CENTK
-          << "],[" << INTPI << "," << INTPJ << "," << INTPK << "],[" << ORDERI
-          << "," << ORDERJ << "," << ORDERK << "," << FB << "]>[thread=" << i
-          << "]";
-      timers.emplace_back(buf.str());
-    }
-  });
-
-  Timer &timer = timers.at(thread_num);
+  Timer &timer = prolongate_get_timer(have_timers, timers, CENTI, CENTJ, CENTK,
+                                      INTPI, INTPJ, INTPK, ORDERI, ORDERJ,
+                                      ORDERK, FB);
   Interval interval(timer);
 
-  for (int d = 0; d < dim; ++d)
+  for (int d = 0; d < pdim; ++d)
     assert(ratio.getVect()[d] == 2);
   // ??? assert(gpu_or_cpu == RunOn::Cpu);
 
@@ -1316,15 +1124,11 @@ void prolongate_3d_rf2<
   using STENCILJ = interp1d<CENTJ, INTPJ, ORDERJ>;
   using STENCILK = interp1d<CENTK, INTPK, ORDERK>;
 
-  constexpr vect<centering_t, dim> centering{CENTI, CENTJ, CENTK};
-  constexpr vect<interpolation_t, dim> interpolation{INTPI, INTPJ, INTPK};
-  constexpr vect<int, dim> order{ORDERI, ORDERJ, ORDERK};
+  constexpr vect<centering_t, pdim> centering{CENTI, CENTJ, CENTK};
+  constexpr vect<interpolation_t, pdim> interpolation{INTPI, INTPJ, INTPK};
+  constexpr vect<int, pdim> order{ORDERI, ORDERJ, ORDERK};
 
-  {
-    static test_interp1d<CENTI, INTPI, ORDERI, CCTK_REAL> testi;
-    static test_interp1d<CENTJ, INTPJ, ORDERJ, CCTK_REAL> testj;
-    static test_interp1d<CENTK, INTPK, ORDERK, CCTK_REAL> testk;
-  }
+  prolongate_run_tests_1d();
 
 #ifdef CCTK_DEBUG
   // The points we will access, i.e. the coarsened fine region, with ghosts
@@ -1335,14 +1139,14 @@ void prolongate_3d_rf2<
   const auto crsebox = crse.box();
   const auto finebox = fine.box();
 
-  constexpr vect<int, dim> required_ghosts{
+  constexpr vect<int, pdim> required_ghosts{
       STENCILI::required_ghosts,
       STENCILJ::required_ghosts,
       STENCILK::required_ghosts,
   };
 
   // Do we need shifted stencils?
-  constexpr vect<bool, dim> use_shift{interpolation[0] == ENO && order[0] > 0,
+  constexpr vect<bool, pdim> use_shift{interpolation[0] == ENO && order[0] > 0,
                                       interpolation[1] == ENO && order[1] > 0,
                                       interpolation[2] == ENO && order[2] > 0};
 
@@ -1388,45 +1192,47 @@ void prolongate_3d_rf2<
 
     // Undivided differences
     // Maximum ENO shift
-    constexpr vect<int, dim> maxshift{use_shift[0] ? required_ghosts[0] / 2 : 0,
+    constexpr vect<int, pdim> maxshift{use_shift[0] ? required_ghosts[0] / 2 : 0,
                                       use_shift[1] ? required_ghosts[1] / 2 : 0,
                                       use_shift[2] ? required_ghosts[2] / 2
                                                    : 0};
 
     // We don't pre-calculate the undivided differences
 
-    const vect<int, dim> imin{target_region.loVect()[0],
+    const vect<int, pdim> imin{target_region.loVect()[0],
                               target_region.loVect()[1],
                               target_region.loVect()[2]};
-    const vect<int, dim> imax{target_region.hiVect()[0] + 1,
+    const vect<int, pdim> imax{target_region.hiVect()[0] + 1,
                               target_region.hiVect()[1] + 1,
                               target_region.hiVect()[2] + 1};
     loop_region(
-        [=] CCTK_DEVICE(const vect<int, dim> &ifine) __attribute__((
+        [=] CCTK_DEVICE(const vect<int, pdim> &ifine) __attribute__((
             __always_inline__, __flatten__)) {
+          // nvcc captures nothing whose first use is inside `if constexpr`
+          amrex::ignore_unused(crse, setfine);
           // Redefine `constexpr` values since they are only captured as
           // `const` by nvcc
-          constexpr vect<interpolation_t, dim> interpolation{INTPI, INTPJ,
+          constexpr vect<interpolation_t, pdim> interpolation{INTPI, INTPJ,
                                                              INTPK};
-          constexpr vect<int, dim> order{ORDERI, ORDERJ, ORDERK};
+          constexpr vect<int, pdim> order{ORDERI, ORDERJ, ORDERK};
           // Do we need shifted stencils?
-          constexpr vect<bool, dim> use_shift{
+          constexpr vect<bool, pdim> use_shift{
               interpolation[0] == ENO && order[0] > 0,
               interpolation[1] == ENO && order[1] > 0,
               interpolation[2] == ENO && order[2] > 0};
           // Maximum ENO shift
-          constexpr vect<int, dim> maxshift{
+          constexpr vect<int, pdim> maxshift{
               use_shift[0] ? required_ghosts[0] / 2 : 0,
               use_shift[1] ? required_ghosts[1] / 2 : 0,
               use_shift[2] ? required_ghosts[2] / 2 : 0};
 
-          const vect<int, dim> icrse = ifine >> 1;
-          const vect<int, dim> off = ifine & 0x1;
+          const vect<int, pdim> icrse = ifine >> 1;
+          const vect<int, pdim> off = ifine & 0x1;
 
           // Choose stencil shift
-          vect<int, dim> shift{0, 0, 0};
+          vect<int, pdim> shift{0, 0, 0};
           constexpr bool any_use_shift = any(use_shift);
-          if (any_use_shift) {
+          if constexpr (any_use_shift) {
             CCTK_REAL min_dd = 1 / CCTK_REAL(0);
             // Loop over all possible shifts
             for (int sk = -maxshift[2]; sk <= +maxshift[2]; ++sk) {
@@ -1437,19 +1243,19 @@ void prolongate_3d_rf2<
                   // This stencil radius already takes the shift into account,
                   // but only for stencils that use a shift. Undo this; we add
                   // the shift back later manually.
-                  vect<std::array<int, 2>, dim> stencil_radius{
+                  vect<std::array<int, 2>, pdim> stencil_radius{
                       STENCILI().stencil_radius(si, off[0]),
                       STENCILJ().stencil_radius(sj, off[1]),
                       STENCILK().stencil_radius(sk, off[2])};
-                  if (use_shift[0]) {
+                  if constexpr (use_shift[0]) {
                     stencil_radius[0][0] -= si;
                     stencil_radius[0][1] -= si;
                   }
-                  if (use_shift[1]) {
+                  if constexpr (use_shift[1]) {
                     stencil_radius[1][0] -= sj;
                     stencil_radius[1][1] -= sj;
                   }
-                  if (use_shift[2]) {
+                  if constexpr (use_shift[2]) {
                     stencil_radius[2][0] -= sk;
                     stencil_radius[2][1] -= sk;
                   }
@@ -1458,7 +1264,7 @@ void prolongate_3d_rf2<
                   // looping over the y- and z-directions and finding the
                   // maximum undivided difference there
                   CCTK_REAL ddx = 0;
-                  if (use_shift[0]) {
+                  if constexpr (use_shift[0]) {
                     for (int dk = stencil_radius[2][0];
                          dk <= stencil_radius[2][1]; ++dk) {
                       for (int dj = stencil_radius[1][0];
@@ -1477,7 +1283,7 @@ void prolongate_3d_rf2<
 
                   // Same with y-undivided differences
                   CCTK_REAL ddy = 0;
-                  if (use_shift[1]) {
+                  if constexpr (use_shift[1]) {
                     for (int dk = stencil_radius[2][0];
                          dk <= stencil_radius[2][1]; ++dk) {
                       for (int di = stencil_radius[0][0];
@@ -1496,7 +1302,7 @@ void prolongate_3d_rf2<
 
                   // Same with z-undivided differences
                   CCTK_REAL ddz = 0;
-                  if (use_shift[2]) {
+                  if constexpr (use_shift[2]) {
                     for (int dj = stencil_radius[1][0];
                          dj <= stencil_radius[1][1]; ++dj) {
                       for (int di = stencil_radius[0][0];
@@ -1702,44 +1508,15 @@ void prolongate_3d_rf2<
 template <centering_t CENTI, centering_t CENTJ, centering_t CENTK,
           interpolation_t INTPI, interpolation_t INTPJ, interpolation_t INTPK,
           int ORDERI, int ORDERJ, int ORDERK, fallback_t FB>
-void prolongate_3d_rf2<
-    CENTI, CENTJ, CENTK, INTPI, INTPJ, INTPK, ORDERI, ORDERJ, ORDERK,
-    FB>::interp_per_group(const amrex::FArrayBox &crse_box, const int crse_comp,
-                          amrex::FArrayBox &fine_box, const int fine_comp,
-                          const int ncomps, const amrex::Box &fine_region,
-                          const amrex::IntVect &ratio,
-                          const amrex::Geometry &crse_geom,
-                          const amrex::Geometry &fine_geom,
-                          amrex::Vector<amrex::BCRec> const &bcr,
-                          const int actual_comp, const int actual_state,
-                          const amrex::RunOn gpu_or_cpu) {
-  DECLARE_CCTK_PARAMETERS;
-
+void prolongate_interp_per_group_impl(
+    const amrex::FArrayBox &crse_box, const int crse_comp,
+    amrex::FArrayBox &fine_box, const int fine_comp, const int ncomps,
+    const amrex::Box &fine_region, const amrex::IntVect &ratio,
+    const int actual_comp, const int actual_state) {
   constexpr int maxncomps = 16;
   assert(ncomps <= maxncomps);
 
-  static std::once_flag have_timers;
-  static std::vector<Timer> timers;
-
-  const int thread_num = omp_get_thread_num();
-
-  call_once(have_timers, [&]() {
-    const int num_threads = omp_get_num_threads();
-    timers.reserve(num_threads);
-    for (int i = 0; i < num_threads; ++i) {
-      std::ostringstream buf;
-      buf << "prolongate_3d_rf2<[" << CENTI << "," << CENTJ << "," << CENTK
-          << "],[" << INTPI << "," << INTPJ << "," << INTPK << "],[" << ORDERI
-          << "," << ORDERJ << "," << ORDERK << "," << FB << "]>[thread=" << i
-          << "]";
-      timers.emplace_back(buf.str());
-    }
-  });
-
-  Timer &timer = timers.at(thread_num);
-  Interval interval(timer);
-
-  for (int d = 0; d < dim; ++d)
+  for (int d = 0; d < pdim; ++d)
     assert(ratio.getVect()[d] == 2);
   // ??? assert(gpu_or_cpu == RunOn::Cpu);
 
@@ -1754,33 +1531,30 @@ void prolongate_3d_rf2<
   using STENCILJ = interp1d<CENTJ, INTPJ, ORDERJ>;
   using STENCILK = interp1d<CENTK, INTPK, ORDERK>;
 
-  constexpr vect<centering_t, dim> centering{CENTI, CENTJ, CENTK};
-  constexpr vect<interpolation_t, dim> interpolation{INTPI, INTPJ, INTPK};
-  constexpr vect<int, dim> order{ORDERI, ORDERJ, ORDERK};
+  constexpr vect<centering_t, pdim> centering{CENTI, CENTJ, CENTK};
+  constexpr vect<interpolation_t, pdim> interpolation{INTPI, INTPJ, INTPK};
+  constexpr vect<int, pdim> order{ORDERI, ORDERJ, ORDERK};
 
-  {
-    static test_interp1d<CENTI, INTPI, ORDERI, CCTK_REAL> testi;
-    static test_interp1d<CENTJ, INTPJ, ORDERJ, CCTK_REAL> testj;
-    static test_interp1d<CENTK, INTPK, ORDERK, CCTK_REAL> testk;
-  }
-
-#ifdef CCTK_DEBUG
-  // The points we will access, i.e. the coarsened fine region, with ghosts
-  // added
-  const amrex::Box source_region = CoarseBox(target_region, /*reffact*/ 2);
-#endif
+  prolongate_run_tests_1d();
 
   const auto crsebox = crse_box.box();
   const auto finebox = fine_box.box();
 
-  constexpr vect<int, dim> required_ghosts{
+  constexpr vect<int, pdim> required_ghosts{
       STENCILI::required_ghosts,
       STENCILJ::required_ghosts,
       STENCILK::required_ghosts,
   };
 
+#ifdef CCTK_DEBUG
+  // The points we will access, i.e. the coarsened fine region, with ghosts
+  // added
+  const amrex::Box source_region =
+      prolongate_coarse_box(target_region, amrex::IntVect(2), required_ghosts);
+#endif
+
   // Do we need shifted stencils?
-  constexpr vect<bool, dim> use_shift{interpolation[0] == ENO && order[0] > 0,
+  constexpr vect<bool, pdim> use_shift{interpolation[0] == ENO && order[0] > 0,
                                       interpolation[1] == ENO && order[1] > 0,
                                       interpolation[2] == ENO && order[2] > 0};
 
@@ -1832,43 +1606,45 @@ void prolongate_3d_rf2<
 
   // Undivided differences
   // Maximum ENO shift
-  constexpr vect<int, dim> maxshift{use_shift[0] ? required_ghosts[0] / 2 : 0,
+  constexpr vect<int, pdim> maxshift{use_shift[0] ? required_ghosts[0] / 2 : 0,
                                     use_shift[1] ? required_ghosts[1] / 2 : 0,
                                     use_shift[2] ? required_ghosts[2] / 2 : 0};
 
   // We don't pre-calculate the undivided differences
 
-  const vect<int, dim> imin{target_region.loVect()[0],
+  const vect<int, pdim> imin{target_region.loVect()[0],
                             target_region.loVect()[1],
                             target_region.loVect()[2]};
-  const vect<int, dim> imax{target_region.hiVect()[0] + 1,
+  const vect<int, pdim> imax{target_region.hiVect()[0] + 1,
                             target_region.hiVect()[1] + 1,
                             target_region.hiVect()[2] + 1};
   loop_region(
-      [=] CCTK_DEVICE(const vect<int, dim> &ifine) __attribute__((
+      [=] CCTK_DEVICE(const vect<int, pdim> &ifine) __attribute__((
           __always_inline__, __flatten__)) {
+        // nvcc captures nothing whose first use is inside `if constexpr`
+        amrex::ignore_unused(crse, setfine, ncomps);
         // Redefine `constexpr` values since they are only captured as
         // `const` by nvcc
-        constexpr vect<interpolation_t, dim> interpolation{INTPI, INTPJ, INTPK};
-        constexpr vect<int, dim> order{ORDERI, ORDERJ, ORDERK};
+        constexpr vect<interpolation_t, pdim> interpolation{INTPI, INTPJ, INTPK};
+        constexpr vect<int, pdim> order{ORDERI, ORDERJ, ORDERK};
         // Do we need shifted stencils?
-        constexpr vect<bool, dim> use_shift{
+        constexpr vect<bool, pdim> use_shift{
             interpolation[0] == ENO && order[0] > 0,
             interpolation[1] == ENO && order[1] > 0,
             interpolation[2] == ENO && order[2] > 0};
         // Maximum ENO shift
-        constexpr vect<int, dim> maxshift{
+        constexpr vect<int, pdim> maxshift{
             use_shift[0] ? required_ghosts[0] / 2 : 0,
             use_shift[1] ? required_ghosts[1] / 2 : 0,
             use_shift[2] ? required_ghosts[2] / 2 : 0};
 
-        const vect<int, dim> icrse = ifine >> 1;
-        const vect<int, dim> off = ifine & 0x1;
+        const vect<int, pdim> icrse = ifine >> 1;
+        const vect<int, pdim> off = ifine & 0x1;
 
         // Choose stencil shift
-        vect<int, dim> shift{0, 0, 0};
+        vect<int, pdim> shift{0, 0, 0};
         constexpr bool any_use_shift = any(use_shift);
-        if (any_use_shift) {
+        if constexpr (any_use_shift) {
           CCTK_REAL min_dd = 1 / CCTK_REAL(0);
           // Loop over all possible shifts
           for (int sk = -maxshift[2]; sk <= +maxshift[2]; ++sk) {
@@ -1879,19 +1655,19 @@ void prolongate_3d_rf2<
                 // This stencil radius already takes the shift into account,
                 // but only for stencils that use a shift. Undo this; we add
                 // the shift back later manually.
-                vect<std::array<int, 2>, dim> stencil_radius{
+                vect<std::array<int, 2>, pdim> stencil_radius{
                     STENCILI().stencil_radius(si, off[0]),
                     STENCILJ().stencil_radius(sj, off[1]),
                     STENCILK().stencil_radius(sk, off[2])};
-                if (use_shift[0]) {
+                if constexpr (use_shift[0]) {
                   stencil_radius[0][0] -= si;
                   stencil_radius[0][1] -= si;
                 }
-                if (use_shift[1]) {
+                if constexpr (use_shift[1]) {
                   stencil_radius[1][0] -= sj;
                   stencil_radius[1][1] -= sj;
                 }
-                if (use_shift[2]) {
+                if constexpr (use_shift[2]) {
                   stencil_radius[2][0] -= sk;
                   stencil_radius[2][1] -= sk;
                 }
@@ -1900,7 +1676,7 @@ void prolongate_3d_rf2<
                 // looping over the y- and z-directions and finding the
                 // maximum undivided difference there
                 CCTK_REAL ddx = 0;
-                if (use_shift[0]) {
+                if constexpr (use_shift[0]) {
                   for (int comp = 0; comp < ncomps; ++comp) {
                     for (int dk = stencil_radius[2][0];
                          dk <= stencil_radius[2][1]; ++dk) {
@@ -1921,7 +1697,7 @@ void prolongate_3d_rf2<
 
                 // Same with y-undivided differences
                 CCTK_REAL ddy = 0;
-                if (use_shift[1]) {
+                if constexpr (use_shift[1]) {
                   for (int comp = 0; comp < ncomps; ++comp) {
                     for (int dk = stencil_radius[2][0];
                          dk <= stencil_radius[2][1]; ++dk) {
@@ -1942,7 +1718,7 @@ void prolongate_3d_rf2<
 
                 // Same with z-undivided differences
                 CCTK_REAL ddz = 0;
-                if (use_shift[2]) {
+                if constexpr (use_shift[2]) {
                   for (int comp = 0; comp < ncomps; ++comp) {
                     for (int dj = stencil_radius[1][0];
                          dj <= stencil_radius[1][1]; ++dj) {
@@ -1975,37 +1751,60 @@ void prolongate_3d_rf2<
           }
         } // if any_use_shift
 
-        std::array<CCTK_REAL, maxncomps> vals;
-        for (int comp = 0; comp < ncomps; ++comp)
-          vals[comp] = call_stencil_3d(
-              [&](const int di, const int dj, const int dk)
-                  __attribute__((__always_inline__, __flatten__)) {
-                    return crse(icrse[0] + di, icrse[1] + dj, icrse[2] + dk,
-                                comp);
-                  },
-              [&](const auto &crse) __attribute__((__always_inline__,
-                                                   __flatten__)) {
-                return interp1d<CENTI, INTPI, ORDERI>()(crse, shift[0], off[0]);
-              },
-              [&](const auto &crse) __attribute__((__always_inline__,
-                                                   __flatten__)) {
-                return interp1d<CENTJ, INTPJ, ORDERJ>()(crse, shift[1], off[1]);
-              },
-              [&](const auto &crse) __attribute__((__always_inline__,
-                                                   __flatten__)) {
-                return interp1d<CENTK, INTPK, ORDERK>()(crse, shift[2], off[2]);
-              });
-
-        std::array<CCTK_REAL, maxncomps> ress;
-
         if constexpr (FB == FB_NONE || ((INTPI != CONS || ORDERI <= 1) &&
                                         (INTPJ != CONS || ORDERJ <= 1) &&
                                         (INTPK != CONS || ORDERK <= 1))) {
 
-          for (int comp = 0; comp < ncomps; ++comp)
-            ress[comp] = vals[comp];
+          for (int comp = 0; comp < ncomps; ++comp) {
+            const CCTK_REAL val = call_stencil_3d(
+                [&](const int di, const int dj, const int dk)
+                    __attribute__((__always_inline__, __flatten__)) {
+                      return crse(icrse[0] + di, icrse[1] + dj, icrse[2] + dk,
+                                  comp);
+                    },
+                [&](const auto &crse) __attribute__((__always_inline__,
+                                                     __flatten__)) {
+                  return interp1d<CENTI, INTPI, ORDERI>()(crse, shift[0],
+                                                          off[0]);
+                },
+                [&](const auto &crse) __attribute__((__always_inline__,
+                                                     __flatten__)) {
+                  return interp1d<CENTJ, INTPJ, ORDERJ>()(crse, shift[1],
+                                                          off[1]);
+                },
+                [&](const auto &crse) __attribute__((__always_inline__,
+                                                     __flatten__)) {
+                  return interp1d<CENTK, INTPK, ORDERK>()(crse, shift[2],
+                                                          off[2]);
+                });
+            setfine(ifine[0], ifine[1], ifine[2], comp, val);
+          }
 
         } else {
+
+          std::array<CCTK_REAL, maxncomps> vals;
+          for (int comp = 0; comp < ncomps; ++comp)
+            vals[comp] = call_stencil_3d(
+                [&](const int di, const int dj, const int dk)
+                    __attribute__((__always_inline__, __flatten__)) {
+                      return crse(icrse[0] + di, icrse[1] + dj, icrse[2] + dk,
+                                  comp);
+                    },
+                [&](const auto &crse) __attribute__((__always_inline__,
+                                                     __flatten__)) {
+                  return interp1d<CENTI, INTPI, ORDERI>()(crse, shift[0],
+                                                          off[0]);
+                },
+                [&](const auto &crse) __attribute__((__always_inline__,
+                                                     __flatten__)) {
+                  return interp1d<CENTJ, INTPJ, ORDERJ>()(crse, shift[1],
+                                                          off[1]);
+                },
+                [&](const auto &crse) __attribute__((__always_inline__,
+                                                     __flatten__)) {
+                  return interp1d<CENTK, INTPK, ORDERK>()(crse, shift[2],
+                                                          off[2]);
+                });
 
           bool need_fallback = false;
           {
@@ -2149,12 +1948,10 @@ void prolongate_3d_rf2<
           }
 
           for (int comp = 0; comp < ncomps; ++comp)
-            ress[comp] = need_fallback ? val_lins[comp] : vals[comp];
+            setfine(ifine[0], ifine[1], ifine[2], comp,
+                    need_fallback ? val_lins[comp] : vals[comp]);
 
         } // if FB != FB_NONE
-
-        for (int comp = 0; comp < ncomps; ++comp)
-          setfine(ifine[0], ifine[1], ifine[2], comp, ress[comp]);
       },
       imin, imax);
 
@@ -2180,6 +1977,38 @@ template <centering_t CENTI, centering_t CENTJ, centering_t CENTK,
           int ORDERI, int ORDERJ, int ORDERK, fallback_t FB>
 void prolongate_3d_rf2<
     CENTI, CENTJ, CENTK, INTPI, INTPJ, INTPK, ORDERI, ORDERJ, ORDERK,
+    FB>::interp_per_group(const amrex::FArrayBox &crse_box, const int crse_comp,
+                          amrex::FArrayBox &fine_box, const int fine_comp,
+                          const int ncomps, const amrex::Box &fine_region,
+                          const amrex::IntVect &ratio,
+                          const amrex::Geometry &crse_geom,
+                          const amrex::Geometry &fine_geom,
+                          amrex::Vector<amrex::BCRec> const &bcr,
+                          const int actual_comp, const int actual_state,
+                          const amrex::RunOn gpu_or_cpu) {
+  static std::once_flag have_timers;
+  static std::vector<Timer> timers;
+  Timer &timer = prolongate_get_timer(have_timers, timers, CENTI, CENTJ, CENTK,
+                                      INTPI, INTPJ, INTPK, ORDERI, ORDERJ,
+                                      ORDERK, FB);
+  Interval interval(timer);
+  // In interp_per_group, fallback applies only when a CONS axis has order > 1.
+  constexpr fallback_t GROUP_FB =
+      ((INTPI == CONS && ORDERI > 1) || (INTPJ == CONS && ORDERJ > 1) ||
+       (INTPK == CONS && ORDERK > 1))
+          ? FB
+          : FB_NONE;
+  prolongate_interp_per_group_impl<CENTI, CENTJ, CENTK, INTPI, INTPJ, INTPK,
+                                   ORDERI, ORDERJ, ORDERK, GROUP_FB>(
+      crse_box, crse_comp, fine_box, fine_comp, ncomps, fine_region, ratio,
+      actual_comp, actual_state);
+}
+
+template <centering_t CENTI, centering_t CENTJ, centering_t CENTK,
+          interpolation_t INTPI, interpolation_t INTPJ, interpolation_t INTPK,
+          int ORDERI, int ORDERJ, int ORDERK, fallback_t FB>
+void prolongate_3d_rf2<
+    CENTI, CENTJ, CENTK, INTPI, INTPJ, INTPK, ORDERI, ORDERJ, ORDERK,
     FB>::interp(const amrex::FArrayBox &crse_box, const int crse_comp,
                 amrex::FArrayBox &fine_box, const int fine_comp,
                 const int ncomps, const amrex::Box &fine_region,
@@ -2188,14 +2017,14 @@ void prolongate_3d_rf2<
                 amrex::Vector<amrex::BCRec> const &bcr, const int actual_comp,
                 const int actual_state, const amrex::RunOn gpu_or_cpu) {
   DECLARE_CCTK_PARAMETERS;
-  if (!prolongate_per_group)
+  if (prolongate_per_group)
+    interp_per_group(crse_box, crse_comp, fine_box, fine_comp, ncomps,
+                     fine_region, ratio, crse_geom, fine_geom, bcr,
+                     actual_comp, actual_state, gpu_or_cpu);
+  else
     interp_per_var(crse_box, crse_comp, fine_box, fine_comp, ncomps,
                    fine_region, ratio, crse_geom, fine_geom, bcr, actual_comp,
                    actual_state, gpu_or_cpu);
-  else
-    interp_per_group(crse_box, crse_comp, fine_box, fine_comp, ncomps,
-                     fine_region, ratio, crse_geom, fine_geom, bcr, actual_comp,
-                     actual_state, gpu_or_cpu);
 }
 
 template <centering_t CENTI, centering_t CENTJ, centering_t CENTK,
