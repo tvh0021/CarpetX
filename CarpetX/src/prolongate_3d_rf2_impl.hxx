@@ -482,16 +482,18 @@ template <int ORDER> struct interp1d<VC, POLY, ORDER> {
     assert(off == 0 || off == 1);
 #endif
 
+    if (off == 0)
+      return crse(0);
+
     constexpr int N = ORDER + 1;
-    // For high orders, a single crse() call site avoids exponential inlining in 3D.
-    if constexpr (ORDER >= 5) {
-      const int npts = off == 0 ? 1 : N;
-      const int i0 = off == 0 ? 0 : N / 2 - off;
+    // For high orders, a single crse() call site in the off==1 branch with a
+    // compile-time trip count avoids exponential inlining while keeping vals[]
+    // in registers on both CPU and GPU.
+    if constexpr (ORDER >= 7) {
+      const int i0 = N / 2 - off;
       T vals[N];
-      for (int i = 0; i < npts; ++i)
+      for (int i = 0; i < N; ++i)
         vals[i] = crse(i - i0);
-      if (off == 0)
-        return vals[0];
       constexpr std::array<T, N> cs = coeffs1d<VC, POLY, ORDER, T>::coeffs;
       T y = 0;
       for (int i = 0; i < N / 2; ++i) {
@@ -507,9 +509,6 @@ template <int ORDER> struct interp1d<VC, POLY, ORDER> {
 #endif
       return y;
     }
-
-    if (off == 0)
-      return crse(0);
 
     constexpr std::array<T, N> cs = coeffs1d<VC, POLY, ORDER, T>::coeffs;
     const int i0 = N / 2 - off;
@@ -630,15 +629,15 @@ template <int ORDER> struct interp1d<VC, HERMITE, ORDER> {
     assert(off == 0 || off == 1);
 #endif
 
+    if (off == 0)
+      return crse(0);
+
     constexpr int N = ORDER + 1;
     if constexpr (ORDER >= 7) {
-      const int npts = off == 0 ? 1 : N;
-      const int i0 = off == 0 ? 0 : N / 2 - off;
+      const int i0 = N / 2 - off;
       T vals[N];
-      for (int i = 0; i < npts; ++i)
+      for (int i = 0; i < N; ++i)
         vals[i] = crse(i - i0);
-      if (off == 0)
-        return vals[0];
       constexpr std::array<T, N> cs = coeffs1d<VC, HERMITE, ORDER, T>::coeffs;
       T y = 0;
       for (int i = 0; i < N / 2; ++i) {
@@ -654,9 +653,6 @@ template <int ORDER> struct interp1d<VC, HERMITE, ORDER> {
 #endif
       return y;
     }
-
-    if (off == 0)
-      return crse(0);
 
     constexpr std::array<T, N> cs = coeffs1d<VC, HERMITE, ORDER, T>::coeffs;
     const int i0 = N / 2 - off;
