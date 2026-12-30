@@ -2,6 +2,27 @@
 
 namespace CarpetX {
 
+#define EXT_ENO_GROUP(CI, CJ, CK, II, IJ, IK, OI, OJ, OK)                      \
+  extern template void                                                         \
+  prolongate_interp_per_group_impl<CI, CJ, CK, II, IJ, IK, OI, OJ, OK,         \
+                                   FB_NONE>(                                   \
+      const amrex::FArrayBox &, int, amrex::FArrayBox &, int, int,             \
+      const amrex::Box &, const amrex::IntVect &, int, int)
+EXT_ENO_GROUP(VC, VC, CC, POLY, POLY, ENO, 3, 3, 2);
+EXT_ENO_GROUP(VC, CC, VC, POLY, ENO, POLY, 3, 2, 3);
+EXT_ENO_GROUP(VC, CC, CC, POLY, ENO, ENO, 3, 2, 2);
+EXT_ENO_GROUP(CC, VC, VC, ENO, POLY, POLY, 2, 3, 3);
+EXT_ENO_GROUP(CC, VC, CC, ENO, POLY, ENO, 2, 3, 2);
+EXT_ENO_GROUP(CC, CC, VC, ENO, ENO, POLY, 2, 2, 3);
+EXT_ENO_GROUP(CC, CC, CC, ENO, ENO, ENO, 2, 2, 2);
+EXT_ENO_GROUP(VC, VC, CC, POLY, POLY, ENO, 5, 5, 2);
+EXT_ENO_GROUP(VC, CC, VC, POLY, ENO, POLY, 5, 2, 5);
+EXT_ENO_GROUP(VC, CC, CC, POLY, ENO, ENO, 5, 2, 2);
+EXT_ENO_GROUP(CC, VC, VC, ENO, POLY, POLY, 2, 5, 5);
+EXT_ENO_GROUP(CC, VC, CC, ENO, POLY, ENO, 2, 5, 2);
+EXT_ENO_GROUP(CC, CC, VC, ENO, ENO, POLY, 2, 2, 5);
+#undef EXT_ENO_GROUP
+
 // Interpolate polynomially in vertex centred directions and conserve
 // with 3rd order accuracy and a linear fallback in cell centred
 // directions

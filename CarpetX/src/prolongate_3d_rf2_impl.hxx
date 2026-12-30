@@ -80,6 +80,12 @@ extern amrex::Interpolater *const prolongate_poly_3d_rf2_c000_o1_ptr;
 extern amrex::Interpolater *const prolongate_poly_3d_rf2_c000_o3_ptr;
 extern amrex::Interpolater *const prolongate_poly_3d_rf2_c000_o5_ptr;
 extern amrex::Interpolater *const prolongate_poly_3d_rf2_c000_o7_ptr;
+extern amrex::Interpolater *const prolongate_poly_cons3lfb_3d_rf2_c001_o5_ptr;
+extern amrex::Interpolater *const prolongate_poly_cons3lfb_3d_rf2_c010_o5_ptr;
+extern amrex::Interpolater *const prolongate_poly_cons3lfb_3d_rf2_c011_o5_ptr;
+extern amrex::Interpolater *const prolongate_poly_cons3lfb_3d_rf2_c100_o5_ptr;
+extern amrex::Interpolater *const prolongate_poly_cons3lfb_3d_rf2_c101_o5_ptr;
+extern amrex::Interpolater *const prolongate_poly_cons3lfb_3d_rf2_c110_o5_ptr;
 
 namespace {
 using Arith::any;
@@ -1504,29 +1510,13 @@ void prolongate_3d_rf2<
 template <centering_t CENTI, centering_t CENTJ, centering_t CENTK,
           interpolation_t INTPI, interpolation_t INTPJ, interpolation_t INTPK,
           int ORDERI, int ORDERJ, int ORDERK, fallback_t FB>
-void prolongate_3d_rf2<
-    CENTI, CENTJ, CENTK, INTPI, INTPJ, INTPK, ORDERI, ORDERJ, ORDERK,
-    FB>::interp_per_group(const amrex::FArrayBox &crse_box, const int crse_comp,
-                          amrex::FArrayBox &fine_box, const int fine_comp,
-                          const int ncomps, const amrex::Box &fine_region,
-                          const amrex::IntVect &ratio,
-                          const amrex::Geometry &crse_geom,
-                          const amrex::Geometry &fine_geom,
-                          amrex::Vector<amrex::BCRec> const &bcr,
-                          const int actual_comp, const int actual_state,
-                          const amrex::RunOn gpu_or_cpu) {
-  DECLARE_CCTK_PARAMETERS;
-
+void prolongate_interp_per_group_impl(
+    const amrex::FArrayBox &crse_box, const int crse_comp,
+    amrex::FArrayBox &fine_box, const int fine_comp, const int ncomps,
+    const amrex::Box &fine_region, const amrex::IntVect &ratio,
+    const int actual_comp, const int actual_state) {
   constexpr int maxncomps = 16;
   assert(ncomps <= maxncomps);
-
-  static std::once_flag have_timers;
-  static std::vector<Timer> timers;
-
-  Timer &timer = prolongate_get_timer(have_timers, timers, CENTI, CENTJ, CENTK,
-                                      INTPI, INTPJ, INTPK, ORDERI, ORDERJ,
-                                      ORDERK, FB);
-  Interval interval(timer);
 
   for (int d = 0; d < pdim; ++d)
     assert(ratio.getVect()[d] == 2);
@@ -1549,12 +1539,6 @@ void prolongate_3d_rf2<
 
   prolongate_run_tests_1d();
 
-#ifdef CCTK_DEBUG
-  // The points we will access, i.e. the coarsened fine region, with ghosts
-  // added
-  const amrex::Box source_region = CoarseBox(target_region, /*reffact*/ 2);
-#endif
-
   const auto crsebox = crse_box.box();
   const auto finebox = fine_box.box();
 
@@ -1563,6 +1547,13 @@ void prolongate_3d_rf2<
       STENCILJ::required_ghosts,
       STENCILK::required_ghosts,
   };
+
+#ifdef CCTK_DEBUG
+  // The points we will access, i.e. the coarsened fine region, with ghosts
+  // added
+  const amrex::Box source_region =
+      prolongate_coarse_box(target_region, amrex::IntVect(2), required_ghosts);
+#endif
 
   // Do we need shifted stencils?
   constexpr vect<bool, pdim> use_shift{interpolation[0] == ENO && order[0] > 0,
@@ -1958,6 +1949,38 @@ void prolongate_3d_rf2<
   //   amrex::Gpu::synchronize();
   //   AMREX_GPU_ERROR_CHECK();
   // #endif
+}
+
+template <centering_t CENTI, centering_t CENTJ, centering_t CENTK,
+          interpolation_t INTPI, interpolation_t INTPJ, interpolation_t INTPK,
+          int ORDERI, int ORDERJ, int ORDERK, fallback_t FB>
+void prolongate_3d_rf2<
+    CENTI, CENTJ, CENTK, INTPI, INTPJ, INTPK, ORDERI, ORDERJ, ORDERK,
+    FB>::interp_per_group(const amrex::FArrayBox &crse_box, const int crse_comp,
+                          amrex::FArrayBox &fine_box, const int fine_comp,
+                          const int ncomps, const amrex::Box &fine_region,
+                          const amrex::IntVect &ratio,
+                          const amrex::Geometry &crse_geom,
+                          const amrex::Geometry &fine_geom,
+                          amrex::Vector<amrex::BCRec> const &bcr,
+                          const int actual_comp, const int actual_state,
+                          const amrex::RunOn gpu_or_cpu) {
+  static std::once_flag have_timers;
+  static std::vector<Timer> timers;
+  Timer &timer = prolongate_get_timer(have_timers, timers, CENTI, CENTJ, CENTK,
+                                      INTPI, INTPJ, INTPK, ORDERI, ORDERJ,
+                                      ORDERK, FB);
+  Interval interval(timer);
+  // In interp_per_group, fallback applies only when a CONS axis has order > 1.
+  constexpr fallback_t GROUP_FB =
+      ((INTPI == CONS && ORDERI > 1) || (INTPJ == CONS && ORDERJ > 1) ||
+       (INTPK == CONS && ORDERK > 1))
+          ? FB
+          : FB_NONE;
+  prolongate_interp_per_group_impl<CENTI, CENTJ, CENTK, INTPI, INTPJ, INTPK,
+                                   ORDERI, ORDERJ, ORDERK, GROUP_FB>(
+      crse_box, crse_comp, fine_box, fine_comp, ncomps, fine_region, ratio,
+      actual_comp, actual_state);
 }
 
 template <centering_t CENTI, centering_t CENTJ, centering_t CENTK,

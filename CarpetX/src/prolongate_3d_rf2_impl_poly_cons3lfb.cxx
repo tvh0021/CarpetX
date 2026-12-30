@@ -22,19 +22,6 @@ static prolongate_3d_rf2<CC, CC, VC, CONS, CONS, POLY, 3, 3, 3, FB_LINEAR>
 static prolongate_3d_rf2<CC, CC, CC, CONS, CONS, CONS, 3, 3, 3, FB_LINEAR>
     prolongate_poly_cons3lfb_3d_rf2_c111_o3;
 
-static prolongate_3d_rf2<VC, VC, CC, POLY, POLY, CONS, 5, 5, 3, FB_LINEAR>
-    prolongate_poly_cons3lfb_3d_rf2_c001_o5;
-static prolongate_3d_rf2<VC, CC, VC, POLY, CONS, POLY, 5, 3, 5, FB_LINEAR>
-    prolongate_poly_cons3lfb_3d_rf2_c010_o5;
-static prolongate_3d_rf2<VC, CC, CC, POLY, CONS, CONS, 5, 3, 3, FB_LINEAR>
-    prolongate_poly_cons3lfb_3d_rf2_c011_o5;
-static prolongate_3d_rf2<CC, VC, VC, CONS, POLY, POLY, 3, 5, 5, FB_LINEAR>
-    prolongate_poly_cons3lfb_3d_rf2_c100_o5;
-static prolongate_3d_rf2<CC, VC, CC, CONS, POLY, CONS, 3, 5, 3, FB_LINEAR>
-    prolongate_poly_cons3lfb_3d_rf2_c101_o5;
-static prolongate_3d_rf2<CC, CC, VC, CONS, CONS, POLY, 3, 3, 5, FB_LINEAR>
-    prolongate_poly_cons3lfb_3d_rf2_c110_o5;
-
 #if 0
 static prolongate_3d_rf2<VC, VC, VC, POLY, POLY, POLY, 7, 7, 7, FB_LINEAR>    prolongate_poly_cons3lfb_3d_rf2_c000_o7;
 static prolongate_3d_rf2<VC, VC, CC, POLY, POLY, CONS, 7, 7, 3, FB_LINEAR>    prolongate_poly_cons3lfb_3d_rf2_c001_o7;
@@ -73,12 +60,12 @@ const std::map<int, std::array<amrex::Interpolater *, 8> >
         {5,
          {
              prolongate_poly_3d_rf2_c000_o5_ptr,
-             &prolongate_poly_cons3lfb_3d_rf2_c001_o5,
-             &prolongate_poly_cons3lfb_3d_rf2_c010_o5,
-             &prolongate_poly_cons3lfb_3d_rf2_c011_o5,
-             &prolongate_poly_cons3lfb_3d_rf2_c100_o5,
-             &prolongate_poly_cons3lfb_3d_rf2_c101_o5,
-             &prolongate_poly_cons3lfb_3d_rf2_c110_o5,
+             prolongate_poly_cons3lfb_3d_rf2_c001_o5_ptr,
+             prolongate_poly_cons3lfb_3d_rf2_c010_o5_ptr,
+             prolongate_poly_cons3lfb_3d_rf2_c011_o5_ptr,
+             prolongate_poly_cons3lfb_3d_rf2_c100_o5_ptr,
+             prolongate_poly_cons3lfb_3d_rf2_c101_o5_ptr,
+             prolongate_poly_cons3lfb_3d_rf2_c110_o5_ptr,
              &prolongate_poly_cons3lfb_3d_rf2_c111_o3,
          }},
 #if 0
