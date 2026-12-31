@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <cctype>
 #include <cstdlib>
 #if defined __cpp_lib_filesystem && __cpp_lib_filesystem < 201703L
 #include <experimental/filesystem>
@@ -36,10 +37,10 @@ namespace filesystem = std::filesystem;
 #include <iomanip>
 #include <memory>
 #include <mutex>
-#include <regex>
 #include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -105,13 +106,18 @@ std::string make_filename(const std::string &file_name, const int iteration,
 }
 
 int match_filename(const std::string &file_name) {
-  const std::regex filename_regex("[.]it(\\d+)[.]silo$",
-                                  std::regex_constants::ECMAScript);
-  std::smatch sm;
-  regex_search(file_name, sm, filename_regex);
-  if (sm.empty())
+  constexpr std::string_view suffix = ".silo";
+  if (file_name.size() <= suffix.size() + 3 ||
+      file_name.compare(file_name.size() - suffix.size(), suffix.size(),
+                        suffix) != 0)
     return -1;
-  return std::stoi(sm.str(1));
+  const std::size_t end = file_name.size() - suffix.size();
+  std::size_t pos = end;
+  while (pos > 0 && std::isdigit(static_cast<unsigned char>(file_name[pos - 1])))
+    --pos;
+  if (pos == end || pos < 3 || file_name.compare(pos - 3, 3, ".it") != 0)
+    return -1;
+  return std::stoi(file_name.substr(pos, end - pos));
 }
 
 // The optional `band` tag namespaces subcycling consumer-band meshes/vars
@@ -155,7 +161,9 @@ std::string make_varname(const int gi, const int vi, const int patch = -1,
   } else {
     const int v0 = CCTK_FirstVarIndexI(gi);
     varname = CCTK_FullVarName(v0 + vi);
-    varname = regex_replace(varname, std::regex("::"), "-");
+    for (std::size_t pos = 0;
+         (pos = varname.find("::", pos)) != std::string::npos;)
+      varname.replace(pos, 2, 1, '-');
     for (auto &ch : varname)
       ch = tolower(ch);
   }

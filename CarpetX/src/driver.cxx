@@ -6,7 +6,6 @@
 #include "interp.hxx"
 #include "io.hxx"
 #include "logo.hxx"
-#include "loop_device.hxx"
 #include "prolongate_3d_rf2.hxx"
 #include "schedule.hxx"
 #include "timer.hxx"

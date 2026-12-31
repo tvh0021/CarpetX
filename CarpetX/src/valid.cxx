@@ -3,7 +3,7 @@
 #include "timer.hxx"
 #include "valid.hxx"
 
-#include <loop_device.hxx>
+#include <AMReX_Gpu.H>
 
 #include <cctk.h>
 #include <cctk_Parameters.h>
@@ -157,6 +157,128 @@ void warn_if_invalid(const GHExt::GlobalData::ArrayGroupData &groupdata, int vi,
 
 // Poison values to catch uninitialized variables
 
+namespace {
+
+// Enumerate the exact box(es) of a grid component for `where` without
+// templating on the 8 centerings or 4 where_t values.
+template <typename F>
+void for_each_valid_box(const Loop::GridDescBase &grid, const where_t where,
+                        const vect<int, dim> &indextype,
+                        const vect<int, dim> &group_nghostzones,
+                        const F &on_box) {
+  const vect<int, dim> ghost_offset = grid.nghostzones - group_nghostzones;
+  const vect<int, dim> all_min = ghost_offset;
+  const vect<int, dim> all_max = grid.lsh - indextype - ghost_offset;
+  const vect<int, dim> int_min = grid.nghostzones;
+  const vect<int, dim> int_max = grid.lsh - indextype - grid.nghostzones;
+
+  using std::max, std::min;
+  auto emit = [&](const vect<int, dim> &lo, const vect<int, dim> &hi) {
+    const vect<int, dim> imin = max(grid.tmin, lo);
+    const vect<int, dim> imax = min(grid.tmax, hi);
+    if (!any(imax <= imin))
+      on_box(imin, imax);
+  };
+
+  if (where == where_t::everywhere) {
+    emit(all_min, all_max);
+    return;
+  }
+  if (where == where_t::interior) {
+    emit(int_min, int_max);
+    return;
+  }
+  for (int rank = dim - 1; rank >= 0; --rank) {
+    for (int nk = -1; nk <= +1; ++nk) {
+      for (int nj = -1; nj <= +1; ++nj) {
+        for (int ni = -1; ni <= +1; ++ni) {
+          if ((ni == 0) + (nj == 0) + (nk == 0) != rank)
+            continue;
+          const bool active =
+              where == where_t::boundary
+                  ? ((ni != 0 && grid.bbox[ni < 0 ? 0 : 1][0]) ||
+                     (nj != 0 && grid.bbox[nj < 0 ? 0 : 1][1]) ||
+                     (nk != 0 && grid.bbox[nk < 0 ? 0 : 1][2]))
+                  : ((ni == 0 || !grid.bbox[ni < 0 ? 0 : 1][0]) &&
+                     (nj == 0 || !grid.bbox[nj < 0 ? 0 : 1][1]) &&
+                     (nk == 0 || !grid.bbox[nk < 0 ? 0 : 1][2]));
+          if (!active)
+            continue;
+          const vect<int, dim> inormal{ni, nj, nk};
+          vect<int, dim> imin, imax;
+          for (int d = 0; d < dim; ++d) {
+            if (inormal[d] < 0) {
+              imin[d] = all_min[d];
+              imax[d] = int_min[d];
+            } else if (inormal[d] == 0) {
+              imin[d] = int_min[d];
+              imax[d] = int_max[d];
+            } else {
+              imin[d] = int_max[d];
+              imax[d] = all_max[d];
+            }
+          }
+          emit(imin, imax);
+        }
+      }
+    }
+  }
+}
+
+template <typename F>
+void loop_valid_device(const Loop::GridDescBase &grid, const where_t where,
+                       const vect<int, dim> &indextype,
+                       const vect<int, dim> &group_nghostzones, const F &f) {
+  for_each_valid_box(
+      grid, where, indextype, group_nghostzones,
+      [&](const vect<int, dim> &imin, const vect<int, dim> &imax) {
+#ifndef AMREX_USE_GPU
+        for (int k = imin[2]; k < imax[2]; ++k)
+          for (int j = imin[1]; j < imax[1]; ++j)
+#pragma omp simd
+            for (int i = imin[0]; i < imax[0]; ++i)
+              f(vect<int, dim>{i, j, k});
+#else
+        const amrex::Box box(
+            amrex::IntVect(imin[0], imin[1], imin[2]),
+            amrex::IntVect(imax[0] - 1, imax[1] - 1, imax[2] - 1));
+        amrex::ParallelFor(
+            box, [=] CCTK_DEVICE(const int i, const int j, const int k)
+                     CCTK_ATTRIBUTE_ALWAYS_INLINE {
+                       f(vect<int, dim>{i, j, k});
+                     });
+        static const bool gpu_sync_after_every_kernel = []() {
+          int type;
+          const void *const ptr = CCTK_ParameterGet(
+              "gpu_sync_after_every_kernel", "CarpetX", &type);
+          assert(ptr);
+          assert(type == PARAMETER_BOOLEAN);
+          return *static_cast<const CCTK_INT *>(ptr);
+        }();
+        if (gpu_sync_after_every_kernel) {
+          amrex::Gpu::synchronize();
+          AMREX_GPU_ERROR_CHECK();
+        }
+#endif
+      });
+}
+
+template <typename F>
+void loop_valid_host(const Loop::GridDescBase &grid, const where_t where,
+                     const vect<int, dim> &indextype,
+                     const vect<int, dim> &group_nghostzones, const F &f) {
+  for_each_valid_box(
+      grid, where, indextype, group_nghostzones,
+      [&](const vect<int, dim> &imin, const vect<int, dim> &imax) {
+        for (int k = imin[2]; k < imax[2]; ++k)
+          for (int j = imin[1]; j < imax[1]; ++j)
+            for (int i = imin[0]; i < imax[0]; ++i)
+              f(vect<int, dim>{i, j, k});
+      });
+}
+
+} // namespace
+
 // Poison grid functions
 void poison_invalid_gf(const active_levels_t &active_levels, const int gi,
                        const int vi, const int tl) {
@@ -183,33 +305,30 @@ void poison_invalid_gf(const active_levels_t &active_levels, const int gi,
     if (valid.valid_all())
       return;
 
-    const Loop::GridDescBaseDevice grid(cctkGH);
+    const Loop::GridDescBase grid(cctkGH);
     const Loop::GF3D2layout layout(cctkGH, groupdata.indextype);
     const Loop::GF3D2<CCTK_REAL> gf(
         layout, static_cast<CCTK_REAL *>(CCTK_VarDataPtrI(
                     cctkGH, tl, groupdata.firstvarindex + vi)));
 
+    const auto set_poison = [=] CCTK_DEVICE(const vect<int, dim> &I)
+                                CCTK_ATTRIBUTE_ALWAYS_INLINE {
+                                  gf(I) = poison;
+                                };
+
     if (!valid.valid_any()) {
-      grid.loop_device_idx<where_t::everywhere>(
-          groupdata.indextype, groupdata.nghostzones,
-          [=] CCTK_DEVICE(const Loop::PointDesc &p)
-              CCTK_ATTRIBUTE_ALWAYS_INLINE { gf(p.I) = poison; });
+      loop_valid_device(grid, where_t::everywhere, groupdata.indextype,
+                        groupdata.nghostzones, set_poison);
     } else {
       if (!valid.valid_int)
-        grid.loop_device_idx<where_t::interior>(
-            groupdata.indextype, groupdata.nghostzones,
-            [=] CCTK_DEVICE(const Loop::PointDesc &p)
-                CCTK_ATTRIBUTE_ALWAYS_INLINE { gf(p.I) = poison; });
+        loop_valid_device(grid, where_t::interior, groupdata.indextype,
+                          groupdata.nghostzones, set_poison);
       if (!valid.valid_outer)
-        grid.loop_device_idx<where_t::boundary>(
-            groupdata.indextype, groupdata.nghostzones,
-            [=] CCTK_DEVICE(const Loop::PointDesc &p)
-                CCTK_ATTRIBUTE_ALWAYS_INLINE { gf(p.I) = poison; });
+        loop_valid_device(grid, where_t::boundary, groupdata.indextype,
+                          groupdata.nghostzones, set_poison);
       if (!valid.valid_ghosts)
-        grid.loop_device_idx<where_t::ghosts>(
-            groupdata.indextype, groupdata.nghostzones,
-            [=] CCTK_DEVICE(const Loop::PointDesc &p)
-                CCTK_ATTRIBUTE_ALWAYS_INLINE { gf(p.I) = poison; });
+        loop_valid_device(grid, where_t::ghosts, groupdata.indextype,
+                          groupdata.nghostzones, set_poison);
     }
   });
 
@@ -319,33 +438,33 @@ void check_valid_gf(const active_levels_t &active_levels, const int gi,
     if (!valid.valid_any())
       return;
 
-    const Loop::GridDescBaseDevice grid(cctkGH);
+    const Loop::GridDescBase grid(cctkGH);
     const Loop::GF3D2layout layout(cctkGH, groupdata.indextype);
     const Loop::GF3D2<const CCTK_REAL> gf(
         layout, static_cast<const CCTK_REAL *>(CCTK_VarDataPtrI(
                     cctkGH, tl, groupdata.firstvarindex + vi)));
 
     const auto update_poison_found =
-        [=] CCTK_DEVICE(const Loop::PointDesc &p) CCTK_ATTRIBUTE_ALWAYS_INLINE {
-          if (CCTK_BUILTIN_EXPECT(!is_poison(gf(p.I)), true))
+        [=] CCTK_DEVICE(const vect<int, dim> &I) CCTK_ATTRIBUTE_ALWAYS_INLINE {
+          if (CCTK_BUILTIN_EXPECT(!is_poison(gf(I)), true))
             return;
 #pragma omp atomic write
           *poison_found_ptr = 0.0 / 0.0;
         };
 
     if (valid.valid_all()) {
-      grid.loop_device_idx<where_t::everywhere>(
-          groupdata.indextype, groupdata.nghostzones, update_poison_found);
+      loop_valid_device(grid, where_t::everywhere, groupdata.indextype,
+                        groupdata.nghostzones, update_poison_found);
     } else {
       if (valid.valid_int)
-        grid.loop_device_idx<where_t::interior>(
-            groupdata.indextype, groupdata.nghostzones, update_poison_found);
+        loop_valid_device(grid, where_t::interior, groupdata.indextype,
+                          groupdata.nghostzones, update_poison_found);
       if (valid.valid_outer)
-        grid.loop_device_idx<where_t::boundary>(
-            groupdata.indextype, groupdata.nghostzones, update_poison_found);
+        loop_valid_device(grid, where_t::boundary, groupdata.indextype,
+                          groupdata.nghostzones, update_poison_found);
       if (valid.valid_ghosts)
-        grid.loop_device_idx<where_t::ghosts>(
-            groupdata.indextype, groupdata.nghostzones, update_poison_found);
+        loop_valid_device(grid, where_t::ghosts, groupdata.indextype,
+                          groupdata.nghostzones, update_poison_found);
     }
   });
   synchronize();
@@ -384,57 +503,66 @@ void check_valid_gf(const active_levels_t &active_levels, const int gi,
     if (!valid.valid_any())
       return;
 
-    const Loop::GridDescBaseDevice grid(cctkGH);
+    const Loop::GridDescBase grid(cctkGH);
     const Loop::GF3D2layout layout(cctkGH, groupdata.indextype);
     const Loop::GF3D2<const CCTK_REAL> gf(
         layout, static_cast<const CCTK_REAL *>(CCTK_VarDataPtrI(
                     cctkGH, tl, groupdata.firstvarindex + vi)));
 
-    const auto update_nan_count = [&](const Loop::PointDesc &p,
+    const auto update_nan_count = [&](const vect<int, dim> &I,
                                       const where_t where) {
-      if (CCTK_BUILTIN_EXPECT(!is_poison(gf(p.I)), true))
+      if (CCTK_BUILTIN_EXPECT(!is_poison(gf(I)), true))
         return;
+
+      const vect<CCTK_REAL, dim> X =
+          grid.x0 +
+          (grid.lbnd + I -
+           vect<CCTK_REAL, dim>{CCTK_REAL(!groupdata.indextype[0]),
+                                CCTK_REAL(!groupdata.indextype[1]),
+                                CCTK_REAL(!groupdata.indextype[2])} /
+               2) *
+              grid.dx;
 
       using std::fmax, std::fmin, std::max, std::min;
       ++nan_count;
-      nan_imin[0] = min(nan_imin[0], grid.lbnd[0] + p.i);
-      nan_imin[1] = min(nan_imin[1], grid.lbnd[1] + p.j);
-      nan_imin[2] = min(nan_imin[2], grid.lbnd[2] + p.k);
-      nan_imax[0] = max(nan_imax[0], grid.lbnd[0] + p.i);
-      nan_imax[1] = max(nan_imax[1], grid.lbnd[1] + p.j);
-      nan_imax[2] = max(nan_imax[2], grid.lbnd[2] + p.k);
-      nan_xmin[0] = fmin(nan_xmin[0], p.x);
-      nan_xmin[1] = fmin(nan_xmin[1], p.y);
-      nan_xmin[2] = fmin(nan_xmin[2], p.z);
-      nan_xmax[0] = fmax(nan_xmax[0], p.x);
-      nan_xmax[1] = fmax(nan_xmax[1], p.y);
-      nan_xmax[2] = fmax(nan_xmax[2], p.z);
+      nan_imin[0] = min(nan_imin[0], grid.lbnd[0] + I[0]);
+      nan_imin[1] = min(nan_imin[1], grid.lbnd[1] + I[1]);
+      nan_imin[2] = min(nan_imin[2], grid.lbnd[2] + I[2]);
+      nan_imax[0] = max(nan_imax[0], grid.lbnd[0] + I[0]);
+      nan_imax[1] = max(nan_imax[1], grid.lbnd[1] + I[1]);
+      nan_imax[2] = max(nan_imax[2], grid.lbnd[2] + I[2]);
+      nan_xmin[0] = fmin(nan_xmin[0], X[0]);
+      nan_xmin[1] = fmin(nan_xmin[1], X[1]);
+      nan_xmin[2] = fmin(nan_xmin[2], X[2]);
+      nan_xmax[0] = fmax(nan_xmax[0], X[0]);
+      nan_xmax[1] = fmax(nan_xmax[1], X[1]);
+      nan_xmax[2] = fmax(nan_xmax[2], X[2]);
 
       infos.push_back(
-          info_t{where, p.patch, p.level, p.component, p.I, p.X, gf(p.I)});
+          info_t{where, grid.patch, grid.level, grid.component, I, X, gf(I)});
     };
 
     if (valid.valid_all()) {
-      grid.loop_idx(where_t::everywhere, groupdata.indextype,
-                    groupdata.nghostzones, [&](const Loop::PointDesc &p) {
-                      update_nan_count(p, where_t::everywhere);
-                    });
+      loop_valid_host(grid, where_t::everywhere, groupdata.indextype,
+                      groupdata.nghostzones, [&](const vect<int, dim> &I) {
+                        update_nan_count(I, where_t::everywhere);
+                      });
     } else {
       if (valid.valid_int)
-        grid.loop_idx(where_t::interior, groupdata.indextype,
-                      groupdata.nghostzones, [&](const Loop::PointDesc &p) {
-                        update_nan_count(p, where_t::interior);
-                      });
+        loop_valid_host(grid, where_t::interior, groupdata.indextype,
+                        groupdata.nghostzones, [&](const vect<int, dim> &I) {
+                          update_nan_count(I, where_t::interior);
+                        });
       if (valid.valid_outer)
-        grid.loop_idx(where_t::boundary, groupdata.indextype,
-                      groupdata.nghostzones, [&](const Loop::PointDesc &p) {
-                        update_nan_count(p, where_t::boundary);
-                      });
+        loop_valid_host(grid, where_t::boundary, groupdata.indextype,
+                        groupdata.nghostzones, [&](const vect<int, dim> &I) {
+                          update_nan_count(I, where_t::boundary);
+                        });
       if (valid.valid_ghosts)
-        grid.loop_idx(where_t::ghosts, groupdata.indextype,
-                      groupdata.nghostzones, [&](const Loop::PointDesc &p) {
-                        update_nan_count(p, where_t::ghosts);
-                      });
+        loop_valid_host(grid, where_t::ghosts, groupdata.indextype,
+                        groupdata.nghostzones, [&](const vect<int, dim> &I) {
+                          update_nan_count(I, where_t::ghosts);
+                        });
     }
   });
 
@@ -596,7 +724,7 @@ checksums_t calculate_checksums(
         continue;
       const auto &restrict groupdata = *groupdataptr;
 
-      const Loop::GridDescBaseDevice grid(cctkGH);
+      const Loop::GridDescBase grid(cctkGH);
       const Loop::GF3D2layout layout(cctkGH, groupdata.indextype);
 
       for (int vi = 0; vi < groupdata.numvars; ++vi) {
@@ -622,21 +750,21 @@ checksums_t calculate_checksums(
 
           checksum_t checksum(to_check);
           checksum.add(tiletag);
-          const auto add_point = [&](const Loop::PointDesc &p) {
-            checksum.add(gf(p.I));
+          const auto add_point = [&](const vect<int, dim> &I) {
+            checksum.add(gf(I));
           };
 
           if (to_check.valid_int)
-            grid.loop_idx(where_t::interior, groupdata.indextype,
-                          groupdata.nghostzones, add_point);
+            loop_valid_host(grid, where_t::interior, groupdata.indextype,
+                            groupdata.nghostzones, add_point);
 
           if (to_check.valid_outer)
-            grid.loop_idx(where_t::boundary, groupdata.indextype,
-                          groupdata.nghostzones, add_point);
+            loop_valid_host(grid, where_t::boundary, groupdata.indextype,
+                            groupdata.nghostzones, add_point);
 
           if (to_check.valid_ghosts)
-            grid.loop_idx(where_t::ghosts, groupdata.indextype,
-                          groupdata.nghostzones, add_point);
+            loop_valid_host(grid, where_t::ghosts, groupdata.indextype,
+                            groupdata.nghostzones, add_point);
 
 #pragma omp critical(CarpetX_calculate_checksums)
           checksums[tiletag] = checksum;
@@ -673,7 +801,7 @@ void check_checksums(const checksums_t &checksums,
         continue;
       const auto &restrict groupdata = *groupdataptr;
 
-      const Loop::GridDescBaseDevice grid(cctkGH);
+      const Loop::GridDescBase grid(cctkGH);
       const Loop::GF3D2layout layout(cctkGH, groupdata.indextype);
 
       for (int vi = 0; vi < groupdata.numvars; ++vi) {
@@ -694,21 +822,21 @@ void check_checksums(const checksums_t &checksums,
 
           checksum_t checksum(did_check);
           checksum.add(tiletag);
-          const auto add_point = [&](const Loop::PointDesc &p) {
-            checksum.add(gf(p.I));
+          const auto add_point = [&](const vect<int, dim> &I) {
+            checksum.add(gf(I));
           };
 
           if (did_check.valid_int)
-            grid.loop_idx(where_t::interior, groupdata.indextype,
-                          groupdata.nghostzones, add_point);
+            loop_valid_host(grid, where_t::interior, groupdata.indextype,
+                            groupdata.nghostzones, add_point);
 
           if (did_check.valid_outer)
-            grid.loop_idx(where_t::boundary, groupdata.indextype,
-                          groupdata.nghostzones, add_point);
+            loop_valid_host(grid, where_t::boundary, groupdata.indextype,
+                            groupdata.nghostzones, add_point);
 
           if (did_check.valid_ghosts)
-            grid.loop_idx(where_t::ghosts, groupdata.indextype,
-                          groupdata.nghostzones, add_point);
+            loop_valid_host(grid, where_t::ghosts, groupdata.indextype,
+                            groupdata.nghostzones, add_point);
 
           if (checksum != old_checksum)
 #pragma omp critical

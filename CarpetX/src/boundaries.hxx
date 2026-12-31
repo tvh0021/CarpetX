@@ -56,21 +56,17 @@ struct BoundaryCondition {
 
   void apply() const;
 
-  template <int NI, int NJ, int NK> void apply_on_face() const;
+  void apply_on_face(const Arith::vect<int, dim> &inormal) const;
 
-  template <int NI, int NJ, int NK, symmetry_t SCI, boundary_t BCI>
-  void apply_on_face_symbcx(const Arith::vect<int, dim> &bmin,
-                            const Arith::vect<int, dim> &bmax) const;
-
-  template <int NI, int NJ, int NK, symmetry_t SCI, boundary_t BCI,
-            symmetry_t SCJ, boundary_t BCJ>
-  void apply_on_face_symbcxy(const Arith::vect<int, dim> &bmin,
-                             const Arith::vect<int, dim> &bmax) const;
-
-  template <int NI, int NJ, int NK, symmetry_t SCI, boundary_t BCI,
-            symmetry_t SCJ, boundary_t BCJ, symmetry_t SCK, boundary_t BCK>
-  void apply_on_face_symbcxyz(const Arith::vect<int, dim> &bmin,
-                              const Arith::vect<int, dim> &bmax) const;
+  template <bool HAS_ROBIN, bool HAS_LINEXTRAP, bool HAS_REFLECTION>
+  void apply_non_dirichlet(
+      const amrex::Box &box, const Arith::vect<int, dim> &inormal,
+      const Arith::vect<int, dim> &src_offset,
+      const Arith::vect<int, dim> &src_stride,
+      const Arith::vect<bool, dim> &is_robin,
+      const Arith::vect<bool, dim> &is_linextrap, int cmin, int cmax,
+      const Arith::vect<CCTK_REAL, 20> &robin_values,
+      const Arith::vect<CCTK_REAL, 20> &reflection_parities) const;
 };
 
 } // namespace CarpetX
