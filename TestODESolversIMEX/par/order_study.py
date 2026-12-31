@@ -3,7 +3,7 @@
 
 For every method and step count n this script writes a parameter file
 (T = 1, dt = 1/n, 8 cells), runs it and compares the reported errors with
-the reference JSON from research/decisions/gpu4/integrator-check/model_tests.py.
+the reference JSON given with --reference (its generator is not in this repository).
 The study fails if any reference series is incomplete or invalid, or if a
 paired absolute difference exceeds max(1e-9 * abs(reference error), 5e-13).
 

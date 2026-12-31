@@ -19,7 +19,7 @@ extern "C" void ODESolvers_InitConstants(CCTK_ARGUMENTS) {
                       : CCTK_EQUALS(method, "SSPRK3") ? 3
                                                       : 4;
   // The subcycling driver has no stage loop wider than its bands
-  // (CarpetX::max_num_rk_stages) and no ARK436L2SA branch (gpu4 ledger K009).
+  // (CarpetX::max_num_rk_stages) and no ARK436L2SA branch.
   if (use_subcycling && CCTK_EQUALS(method, "ARK436L2SA"))
     CCTK_VERROR("ODESolvers::method = \"%s\" (%d stages) is not supported "
                 "with Driver::use_subcycling; it runs on the unigrid driver "

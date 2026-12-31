@@ -45,7 +45,7 @@ int checked_imex_stage(const imex_tableau_t &tableau, const CCTK_INT stage,
 } // namespace
 
 // Tableau facts of the active IMEX method (ODESolvers::method), exported as
-// aliased functions so that client thorns hold no copies (gpu4 ledger K003).
+// aliased functions so that client thorns hold no copies.
 // Stage indices are 0-based. See interface.ccl.
 
 extern "C" CCTK_INT ODESolvers_ProvideIMEXNumStages() {

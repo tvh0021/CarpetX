@@ -83,6 +83,10 @@ BoundaryCondition::BoundaryCondition(
 }
 
 namespace {
+// Keep this wrapper and keep it noinline. With amrex::ParallelFor called
+// directly, the compiler can form other fused multiply-adds in the Robin
+// condition, which changes results in the last bits. Compare output bit for bit
+// before removing it.
 template <typename F>
 CCTK_ATTRIBUTE_NOINLINE void run_parallel_for(const amrex::Box &box,
                                               const F &f) {
