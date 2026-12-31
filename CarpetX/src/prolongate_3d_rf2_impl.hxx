@@ -2,16 +2,16 @@
 #define CARPETX_CARPETX_PROLONGATE_3D_RF2_IMPL_HXX
 
 #include "prolongate_3d_rf2.hxx"
-
 #include "timer.hxx"
-
 #include <vect.hxx>
-
 #include <cctk.h>
 #include <cctk_Parameters.h>
-
 #include <AMReX_FArrayBox.H>
 #include <AMReX_Gpu.H>
+
+#ifndef __cpp_constinit // C++17: no such keyword; it only checks, the initialisers are constant
+#define constinit
+#endif
 
 #ifndef CCTK_DEVICE
 #define CCTK_DEVICE AMREX_GPU_DEVICE
