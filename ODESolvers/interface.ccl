@@ -16,7 +16,7 @@ CCTK_REAL FUNCTION ODESolvers_GetStepDeltaTime()
 PROVIDES FUNCTION ODESolvers_GetStepDeltaTime WITH ODESolvers_ProvideStepDeltaTime LANGUAGE C
 
 # Tableau facts of the IMEX method selected by ODESolvers::method, so that
-# client thorns read them instead of keeping copies (gpu4 ledger K003). They
+# client thorns read them instead of keeping copies. They
 # follow the parameter's current value. Stage indices are 0-based: stage i is
 # pass i of the IMEX driver's stage loop, which calls ODESolvers_ImplicitRHS if
 # a_imp[i][i] = 0 and ODESolvers_ImplicitStep otherwise, then ODESolvers_RHS.

@@ -274,7 +274,7 @@ class TestIMEX(unittest.TestCase):
         # dense output by num_rk_stages (3 or 4), so it is not supported there.
         subcycling = (THORN / "src/odesolvers_solve_subcycling.cxx").read_text()
         self.assertNotIn("run_imex(imex122);", subcycling)
-        # ARK436L2SA has 6 stages: refused under subcycling (gpu4 K009).
+        # ARK436L2SA has 6 stages: refused under subcycling.
         self.assertNotIn("run_imex(imex_ark436l2sa);", subcycling)
         self.assertIn('CCTK_EQUALS(method, "ARK436L2SA")', subcycling)
 

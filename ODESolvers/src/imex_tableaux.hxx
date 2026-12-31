@@ -10,7 +10,7 @@ namespace ODESolvers {
 
 // Stage storage of imex_tableau_t. Seven, not six, so that a 7-stage
 // additive scheme (e.g. Kennedy & Carpenter ARK4(3)7L[2]SA) fits without
-// another struct change (gpu4 ledger K003). Entries at or beyond nstages
+// another struct change. Entries at or beyond nstages
 // must be zero; the drivers only read entries below nstages.
 inline constexpr int imex_max_stages = 7;
 
