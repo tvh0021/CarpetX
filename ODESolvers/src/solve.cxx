@@ -54,12 +54,6 @@ extern "C" CCTK_INT ODESolvers_ProvideIMEXNumStages() {
   return tableau ? tableau->nstages : 0;
 }
 
-extern "C" CCTK_INT ODESolvers_ProvideIMEXFirstStageExplicit() {
-  DECLARE_CCTK_PARAMETERS;
-  const imex_tableau_t *const tableau = imex_tableau_for_method(method);
-  return tableau && tableau->a_imp[0][0] == 0;
-}
-
 extern "C" CCTK_REAL ODESolvers_ProvideIMEXImplicitWeight(const CCTK_INT stage) {
   const char *const caller = "ODESolvers_IMEXImplicitWeight";
   const imex_tableau_t &tableau = active_imex_tableau(caller);
